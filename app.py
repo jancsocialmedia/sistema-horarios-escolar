@@ -101,8 +101,8 @@ LISTA_PROFESSORES_PILOTO = [
 def init_session_state():
     if "brand" not in st.session_state:
         st.session_state.brand = {
-            "escola_nome": "Colégio Rogacionista - Base Física II / Unidade Brasília",
-            "subtitulo": "Coordenação Pedagógica • Grade Horária Oficial",
+            "escola_nome": "",
+            "subtitulo": "",
             "cor_primaria": "#990000",
             "cor_secundaria": "#DC4900",
             "cor_destaque": "#FEC600",
