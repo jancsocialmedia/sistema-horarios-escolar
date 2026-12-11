@@ -755,22 +755,22 @@ with st.sidebar:
     modulo = st.radio(
         "Selecione a etapa:",
         [
-            "0. Painel geral",
-            "1. Identidade visual",
-            "2. Calendário acadêmico",
-            "3. Turmas e salas físicas",
-            "4. Professores e carga horária",
-            "5. Regras e disponibilidade",
-            "6. Acompanhamentos pedagógicos",
-            "7. Escolinhas culturais e esportivas",
-            "8. Importação de cadastros",
-            "9. Geração da grade regular",
-            "10. Impressão e relatórios"
+            "Painel geral",
+            "Identidade visual",
+            "Calendário acadêmico",
+            "Importação de cadastros",
+            "Turmas e salas físicas",
+            "Professores e carga horária",
+            "Regras e disponibilidade",
+            "Acompanhamentos pedagógicos",
+            "Escolinhas culturais e esportivas",
+            "Geração da grade regular",
+            "Impressão e relatórios"
         ]
     )
     st.divider()
     st.markdown("### 💾 Backup e Restauração")
-    st.caption("Baixe ou restaure um backup `.json` sem precisar mexer no GitHub.")
+    st.warning("Os dados ficam nesta sessão. Antes de fechar ou atualizar o aplicativo, baixe um backup. A restauração recupera também as duas logomarcas.")
     st.download_button(
         label="⬇️ Baixar Backup (.json)",
         data=serializar_estado_json().encode("utf-8"),
@@ -794,7 +794,7 @@ with st.sidebar:
 # ==============================================================================
 # MÓDULO 1: IDENTIDADE VISUAL (WHITE LABEL)
 # ==============================================================================
-if modulo == "0. Painel geral":
+if modulo == "Painel geral":
     st.title("Visão geral")
     st.caption("Ambiente de avaliação • dados por sessão • não inserir dados pessoais reais.")
     c = st.columns(4)
@@ -812,7 +812,7 @@ if modulo == "0. Painel geral":
     else:
         st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
 
-elif modulo == "1. Identidade visual":
+elif modulo == "Identidade visual":
     st.subheader("🎨 Configuração Institucional White Label")
     st.write("Personalize a logomarca, o cabeçalho e a paleta de 3 cores que serão aplicados em toda a plataforma e nos PDFs das portas das salas.")
 
@@ -856,7 +856,7 @@ elif modulo == "1. Identidade visual":
 # ==============================================================================
 # MÓDULO 2: TURMAS E SALAS FÍSICAS
 # ==============================================================================
-elif modulo == "3. Turmas e salas físicas":
+elif modulo == "Turmas e salas físicas":
     st.subheader("🏫 Estrutura de Turmas, Turnos e Salas Físicas")
     st.info("Edite diretamente na tabela abaixo o vínculo de cada turma com sua sala física e os dias em que há 6ª aula (estendida).")
 
@@ -891,7 +891,7 @@ elif modulo == "3. Turmas e salas físicas":
 # ==============================================================================
 # MÓDULO 3: PROFESSORES E CARGA HORÁRIA
 # ==============================================================================
-elif modulo == "4. Professores e carga horária":
+elif modulo == "Professores e carga horária":
     st.subheader("👩‍🏫 Corpo Docente, Bloqueios e Carga Horária Consolidada")
 
     tab_cad, tab_carga = st.tabs(["Cadastro e Bloqueios de Turno", "Resumo Total (Regular + Plantões + Escolinhas)"])
@@ -930,7 +930,7 @@ elif modulo == "4. Professores e carga horária":
 # ==============================================================================
 # MÓDULO 4: PLANTÕES PEDAGÓGICOS
 # ==============================================================================
-elif modulo == "6. Acompanhamentos pedagógicos":
+elif modulo == "Acompanhamentos pedagógicos":
     st.subheader("📚 Plantões Pedagógicos (Acompanhamento o Ano Inteiro)")
     st.markdown("""
     - **Regra de Ouro:** Dois plantões que atendam a **mesma série** nunca podem ocorrer no mesmo dia e horário (permite que o aluno faça sequência de plantões).
@@ -965,7 +965,7 @@ elif modulo == "6. Acompanhamentos pedagógicos":
 # ==============================================================================
 # MÓDULO 5: ESCOLINHAS / OFICINAS E GOOGLE FORMS
 # ==============================================================================
-elif modulo == "7. Escolinhas culturais e esportivas":
+elif modulo == "Escolinhas culturais e esportivas":
     st.subheader("⚽ Escolinhas, Oficinas e Integração com Google Forms")
 
     esc_editadas = st.data_editor(
@@ -1043,7 +1043,7 @@ elif modulo == "7. Escolinhas culturais e esportivas":
 # ==============================================================================
 # MÓDULO 6: GRADE REGULAR COM TRAVA DE SEGURANÇA
 # ==============================================================================
-elif modulo == "5. Regras e disponibilidade":
+elif modulo == "Regras e disponibilidade":
     st.subheader("Regras pedagógicas configuráveis")
     regras = st.session_state.regras
     with st.form("regras_form"):
@@ -1062,7 +1062,7 @@ elif modulo == "5. Regras e disponibilidade":
             st.session_state[chave] = editado
             st.success("Salvo na sessão.")
 
-elif modulo == "8. Importação de cadastros":
+elif modulo == "Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
     chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","inscritos_escolinhas_df")}
     modelo = io.BytesIO()
@@ -1103,7 +1103,7 @@ elif modulo == "8. Importação de cadastros":
         except Exception as e:
             st.error(f"Não foi possível importar: {e}")
 
-elif modulo == "9. Geração da grade regular":
+elif modulo == "Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
 
     st.markdown("#### 1. Matriz de Aulas por Turma e Professor")
@@ -1170,7 +1170,7 @@ elif modulo == "9. Geração da grade regular":
 # ==============================================================================
 # MÓDULO 7: IMPRESSÃO DUPLA PARA PORTAS DAS SALAS (PDF)
 # ==============================================================================
-elif modulo == "10. Impressão e relatórios":
+elif modulo == "Impressão e relatórios":
     st.subheader("🖨️ Impressão Dupla para Portas das Salas (PDF A4)")
     st.write("Gera um arquivo PDF A4 por sala física com o timbre da escola, exibindo o horário da turma da **Manhã na parte superior** e o da turma da **Tarde na parte inferior** da mesma folha.")
 
@@ -1191,7 +1191,7 @@ elif modulo == "10. Impressão e relatórios":
         )
 
 
-elif modulo == "2. Calendário acadêmico":
+elif modulo == "Calendário acadêmico":
     st.subheader("Calendário acadêmico institucional")
     st.info("Cadastre ou importe datas sem aulas regulares. A geração prioriza dias com menos suspensões para disciplinas de uma aula semanal. Eventos não confirmados não devem ser marcados como suspensão.")
     periodo = st.session_state.periodo_letivo
