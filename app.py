@@ -1479,20 +1479,20 @@ elif modulo == "Consulta de horários":
                 partes.append('<th style="background:#183451;color:white;padding:8px 4px;border-radius:5px;text-align:center">'+titulo+'</th>')
             partes.append('</tr></thead><tbody>')
             for ini,fim in linhas:
-                partes.append('<tr><th style="text-align:center;font-size:14px;white-space:nowrap;padding:5px 2px">'+html.escape(ini+'–'+fim)+'</th>')
+                partes.append('<tr><th style="text-align:center;font-size:16px;white-space:nowrap;padding:3px 2px">'+html.escape(ini+'–'+fim)+'</th>')
                 for dia in DIAS_SEMANA:
                     itens=g[(g["Dia"]==dia)&(g["Horario"].astype(str).str.strip()==ini+" - "+fim)]
                     if (ini,fim) in pausas:
-                        conteudo='<div style="background:#E5E7EB;color:#374151;border-radius:6px;padding:9px 4px;text-align:center">Intervalo</div>'
+                        conteudo='<div style="background:#E5E7EB;color:#374151;border-radius:6px;padding:5px 4px;text-align:center;font-weight:700">Intervalo</div>'
                     elif itens.empty:
-                        conteudo='<div style="background:#F1F5F9;color:#64748B;border-radius:6px;padding:9px 4px;text-align:center">—</div>'
+                        conteudo='<div style="background:#F1F5F9;color:#64748B;border-radius:6px;padding:5px 4px;text-align:center">—</div>'
                     else:
                         cards=[]
                         for _,e in itens.iterrows():
                             disc=str(e["Disciplina"])
                             cor=cores.get(disc,paleta[sum(ord(c) for c in disc)%len(paleta)])
-                            prof='<div style="font-size:13px;margin-top:2px">'+html.escape(str(e["Professor"]))+'</div>' if mostrar_prof else ''
-                            cards.append('<div style="background:'+cor+';color:#172033;border-radius:6px;padding:6px 4px;text-align:center;min-height:32px;overflow-wrap:anywhere">'+html.escape(nomes.get(disc,disc))+prof+'</div>')
+                            prof='<div style="font-size:13px;margin-top:1px">'+html.escape(str(e["Professor"]))+'</div>' if mostrar_prof else ''
+                            cards.append('<div style="background:'+cor+';color:#172033;border-radius:6px;padding:3px 4px;text-align:center;min-height:26px;line-height:1.2;overflow-wrap:anywhere">'+html.escape(nomes.get(disc,disc))+prof+'</div>')
                         conteudo="".join(cards)
                     partes.append('<td style="padding:0;vertical-align:middle">'+conteudo+'</td>')
                 partes.append('</tr>')
