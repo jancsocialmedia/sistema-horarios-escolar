@@ -107,6 +107,7 @@ SCHEMAS = {
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
+    "grade_historica_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
 }
 def horarios_configurados():
     return st.session_state.get("horarios_segmentos", SLOTS_DEFINICAO)
@@ -174,6 +175,7 @@ def serializar_estado_json():
         "escolinhas_df": st.session_state.escolinhas_df.to_dict(orient="records"),
         "inscritos_escolinhas_df": st.session_state.inscritos_escolinhas_df.to_dict(orient="records"),
         "grade_gerada_df": st.session_state.grade_gerada_df.to_dict(orient="records"),
+        "grade_historica_df": st.session_state.grade_historica_df.to_dict(orient="records"),
         "ultima_geracao": st.session_state.ultima_geracao,
         "regras": st.session_state.regras,
         "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
@@ -254,6 +256,8 @@ def entrar_workspace():
             except Exception:
                 st.error("Não foi possível entrar. Confira as credenciais e a configuração.")
         st.stop()
+    if st.sidebar.button("Atualizar página", key="atualizar_auth", use_container_width=True):
+        st.rerun()
     if st.sidebar.button("Sair da conta", key="sair_auth"):
         try:
             api_request("/auth/v1/logout", "POST", token=token_atual())
@@ -1324,7 +1328,7 @@ elif modulo == "Regras e disponibilidade":
 
 elif modulo == "Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
-    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","inscritos_escolinhas_df")}
+    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df")}
     modelo = io.BytesIO()
     with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
         for k,v in chaves.items():
@@ -1432,17 +1436,59 @@ elif modulo == "Geração da grade regular":
 # ==============================================================================
 elif modulo == "Consulta de horários":
     st.title("Consulta de horários")
-    st.caption("Visualize a grade oficial sem recalcular ou modificar os dados.")
+    st.caption("Consulte a grade gerada ou a grade histórica importada, sem recalcular ou modificar a grade oficial.")
     tipo = st.radio("Consultar por", ["Turma","Professor","Sala"], horizontal=True, key="consulta_tipo")
-    base = st.session_state.grade_gerada_df.copy()
+    with st.expander("Importar grade histórica do Urânia", expanded=st.session_state.grade_historica_df.empty):
+        st.caption("Importe o CSV consolidado dos relatórios reais. A importação não altera a matriz curricular nem a grade gerada.")
+        arq_hist = st.file_uploader("Arquivo CSV da grade histórica", type=["csv"], key="historico_csv")
+        if arq_hist is not None:
+            try:
+                hist = pd.read_csv(arq_hist, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+                cols_hist = SCHEMAS["grade_historica_df"]
+                if not set(cols_hist).issubset(hist.columns):
+                    raise ValueError("O arquivo não possui todas as colunas exigidas.")
+                hist = hist[cols_hist].apply(lambda c: c.str.strip())
+                if hist.empty or hist.eq("").any().any():
+                    raise ValueError("Há campos vazios no arquivo.")
+                if not hist["Dia"].isin(DIAS_SEMANA).all():
+                    raise ValueError("Há dias inválidos.")
+                if hist.duplicated(["Turma","Dia","Aula"]).any():
+                    raise ValueError("Há posições duplicadas na grade.")
+                for horario in hist["Horario"]:
+                    ini_h, fim_h = horario.split(" - ",1)
+                    if not all(re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (ini_h,fim_h)) or not time_to_min(ini_h)<time_to_min(fim_h):
+                        raise ValueError("Horário inválido: "+horario)
+                st.write(f"{len(hist)} aulas de {hist['Turma'].nunique()} turmas.")
+                st.dataframe(hist.head(8),hide_index=True)
+                if st.button("Confirmar importação histórica",key="importar_historico"):
+                    st.session_state.grade_historica_df = hist
+                    ok,msg = salvar_em_disco()
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+            except Exception as e:
+                st.error("Não foi possível importar: "+str(e))
+    fontes = ["Grade gerada", "Grade histórica importada"]
+    fonte = st.radio("Origem dos horários", fontes, index=1 if st.session_state.grade_gerada_df.empty and not st.session_state.grade_historica_df.empty else 0, horizontal=True, key="fonte_consulta")
+    historica = fonte == fontes[1]
+    base = st.session_state.grade_historica_df.copy() if historica else st.session_state.grade_gerada_df.copy()
+    if historica:
+        st.info("Consulta histórica. Estes horários não serão tratados como a grade oficial do novo período.")
     cad = {"Turma":st.session_state.turmas_df["Turma"],"Professor":st.session_state.professores_df["Professor"],"Sala":st.session_state.turmas_df["Sala"]}
-    opcoes = sorted({str(v).strip() for v in cad[tipo].dropna() if str(v).strip()} | {str(v).strip() for v in base[tipo].dropna() if str(v).strip()})
+    if tipo == "Professor":
+        nomes_base = {n.strip() for v in base[tipo].dropna() for n in str(v).split("/") if n.strip()}
+        nomes_cad = {n.strip() for v in cad[tipo].dropna() for n in str(v).split("/") if n.strip()}
+        opcoes = sorted(nomes_base if historica else nomes_base | nomes_cad)
+    else:
+        opcoes = sorted({str(v).strip() for v in base[tipo].dropna() if str(v).strip()} | (set() if historica else {str(v).strip() for v in cad[tipo].dropna() if str(v).strip()}))
     if not opcoes:
         st.info("Cadastre os dados institucionais para consultar os horários.")
     else:
         escolhido = st.selectbox("Selecionar " + tipo.lower(), opcoes, key="consulta_"+tipo)
-        grade = base[base[tipo].astype(str).str.strip() == escolhido].copy()
-        st.caption("Grade oficial gerada em: " + str(st.session_state.ultima_geracao or "ainda não gerada"))
+        filtro = base[tipo].astype(str).map(lambda v: escolhido in [n.strip() for n in v.split("/")]) if tipo == "Professor" else base[tipo].astype(str).str.strip() == escolhido
+        grade = base[filtro].copy()
+        if not historica:
+            st.caption("Grade oficial gerada em: " + str(st.session_state.ultima_geracao or "ainda não gerada"))
         eventos = []
         for _, linha in grade.iterrows():
             try:
@@ -1452,7 +1498,7 @@ elif modulo == "Consulta de horários":
                 eventos.append({"Dia":linha["Dia"],"Inicio":ini,"Fim":fim,"Disciplina":str(linha["Disciplina"]),"Turma":str(linha["Turma"]),"Professor":str(linha["Professor"]),"Sala":str(linha["Sala"]),"Tipo":"Aula regular"})
             except Exception:
                 st.warning("Uma linha da grade possui horário inválido e não foi exibida.")
-        if tipo == "Professor" and st.checkbox("Incluir acompanhamentos, escolinhas e coordenação cadastrados", value=True):
+        if not historica and tipo == "Professor" and st.checkbox("Incluir acompanhamentos, escolinhas e coordenação cadastrados", value=True):
             for chave, rotulo, campo in [("plantoes_df","Acompanhamento","Disciplina"),("escolinhas_df","Escolinha","Modalidade"),("coordenacao_df","Coordenação",None)]:
                 for _, linha in st.session_state[chave].iterrows():
                     if str(linha.get("Professor","")).strip() != escolhido:
@@ -1468,7 +1514,7 @@ elif modulo == "Consulta de horários":
                     except Exception:
                         st.warning("Uma atividade cadastrada possui horário inválido.")
         if not eventos:
-            st.info("Nenhum horário disponível para esta seleção. Gere a grade regular para visualizar as aulas.")
+            st.info("Nenhum horário disponível nesta fonte para a seleção.")
         else:
             df_eventos = pd.DataFrame(eventos).drop_duplicates()
             horarios = sorted({(e["Inicio"],e["Fim"]) for e in eventos},key=lambda p:(time_to_min(p[0]),time_to_min(p[1])))
