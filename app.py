@@ -46,7 +46,8 @@ def datas_suspensas(df):
     datas = set()
     for _, r in df.iterrows():
         if str(r.get("Suspender_Aulas", "")).strip().lower() in ("sim", "true", "1", "yes"):
-            d = pd.to_datetime(r.get("Data"), errors="coerce", dayfirst=True)
+            raw = str(r.get("Data", "")).strip()
+            d = pd.to_datetime(raw, format="%Y-%m-%d" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) else "%d/%m/%Y", errors="coerce")
             if pd.notna(d):
                 datas.add(d.normalize())
     return datas
@@ -106,7 +107,31 @@ SCHEMAS = {
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
 }
+def horarios_configurados():
+    return st.session_state.get("horarios_segmentos", SLOTS_DEFINICAO)
+
+def validar_horarios_segmentos(config):
+    if set(config) != set(SLOTS_DEFINICAO):
+        raise ValueError("Segmentos incompatíveis.")
+    for segmento, aulas in config.items():
+        if len(aulas) != 6:
+            raise ValueError(f"{segmento}: informe seis tempos, inclusive o sexto opcional.")
+        ultimo = -1
+        for i, aula in enumerate(aulas):
+            if aula.get("aula") != SLOTS_DEFINICAO[segmento][i]["aula"]:
+                raise ValueError("Identificação de tempo inválida.")
+            for campo in ("inicio", "fim"):
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(aula.get(campo,""))):
+                    raise ValueError(f"{segmento}: use HH:MM no tempo {i+1}.")
+            ini, fim = time_to_min(aula["inicio"]), time_to_min(aula["fim"])
+            if ini < ultimo or fim <= ini:
+                raise ValueError(f"{segmento}: tempos sobrepostos ou fora de ordem.")
+            ultimo = fim
+    return config
+
 def init_session_state():
+    if "horarios_segmentos" not in st.session_state:
+        st.session_state.horarios_segmentos = json.loads(json.dumps(SLOTS_DEFINICAO))
     if "brand" not in st.session_state:
         st.session_state.brand = {
             "escola_nome": "", "subtitulo": "", "cor_primaria": "#183451",
@@ -138,6 +163,7 @@ def serializar_estado_json():
     brand_copy["logo_documento_b64"] = base64.b64encode(logo_doc).decode("utf-8") if logo_doc else None
     payload = {
         "brand": brand_copy,
+        "horarios_segmentos": horarios_configurados(),
         "calendario_df": st.session_state.calendario_df.fillna("").to_dict(orient="records"),
         "periodo_letivo": st.session_state.periodo_letivo,
         "turmas_df": st.session_state.turmas_df.to_dict(orient="records"),
@@ -166,6 +192,8 @@ def restaurar_estado_json(json_str):
     for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
             st.session_state[key] = pd.DataFrame(data[key]).reindex(columns=list(dict.fromkeys(SCHEMAS[key] + list(pd.DataFrame(data[key]).columns)))) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
+    if isinstance(data.get("horarios_segmentos"), dict):
+        st.session_state.horarios_segmentos = validar_horarios_segmentos(data["horarios_segmentos"])
     if isinstance(data.get("periodo_letivo"), dict):
         st.session_state.periodo_letivo.update(data["periodo_letivo"])
     if isinstance(data.get("regras"), dict):
@@ -429,7 +457,7 @@ def obter_slots_ativos_turma(row_turma):
     dias_6 = [d.strip() for d in str(row_turma["Dias_6_Aula"]).split(",") if d.strip()]
     slots = []
     for dia in DIAS_SEMANA:
-        for s in SLOTS_DEFINICAO[seg]:
+        for s in horarios_configurados()[seg]:
             if s["aula"] == "6ª Aula" and dia not in dias_6:
                 continue
             slots.append({
@@ -532,7 +560,7 @@ def gerar_grade_ortools():
         return None, "A matriz contém turmas não cadastradas."
     if not set(matriz_df["Professor"]).issubset(set(profs_df.index)):
         return None, "A matriz contém professores não cadastrados."
-    if not set(turmas_df["Segmento"]).issubset(SLOTS_DEFINICAO):
+    if not set(turmas_df["Segmento"]).issubset(horarios_configurados()):
         return None, "Há segmentos sem definição de horários."
     cargas = pd.to_numeric(matriz_df["Aulas_Semana"], errors="coerce")
     limites = pd.to_numeric(profs_df["Max_Aulas_Dia"], errors="coerce")
@@ -584,6 +612,8 @@ def gerar_grade_ortools():
     if faltam:
         return None, "Coordenação semanal insuficiente: " + ", ".join(sorted(faltam))
     x = {}
+    carga_disciplina = matriz_df.assign(_carga=cargas).groupby(["Turma","Disciplina"])["_carga"].sum().to_dict()
+    carga_professor = matriz_df.assign(_carga=cargas).groupby("Professor")["_carga"].sum().to_dict()
     por_disciplina_dia = {}
     objetivo_calendario = []
     perdas = {dia: 0 for dia in DIAS_SEMANA}
@@ -627,7 +657,7 @@ def gerar_grade_ortools():
             x[(m_idx, s_idx)] = var
             vars_desta_linha.append(var)
             por_disciplina_dia.setdefault((turma, m_row["Disciplina"], slot["Dia"]), []).append(var)
-            if qtd_aulas == 1:
+            if carga_disciplina[(turma,m_row["Disciplina"])] == 1 or carga_professor[prof] == 1:
                 objetivo_calendario.append(perdas[slot["Dia"]] * var)
 
             alocacoes_por_turma_slot.setdefault((turma, s_idx), []).append(var)
@@ -769,7 +799,7 @@ class PDFPortaSala(FPDF):
             self.cell(w, 7, h, border=1, align="C", fill=True)
         self.ln()
 
-        slots_seg = SLOTS_DEFINICAO[seg]
+        slots_seg = horarios_configurados()[seg]
         dias_6 = [d.strip() for d in str(turma_row["Dias_6_Aula"]).split(",") if d.strip()]
 
         for s in slots_seg:
@@ -1163,6 +1193,28 @@ elif modulo == "Escolinhas culturais e esportivas":
 # ==============================================================================
 elif modulo == "Regras e disponibilidade":
     st.subheader("Regras pedagógicas configuráveis")
+    st.markdown("#### Horários de aulas e intervalos")
+    st.caption("Edite os seis tempos de cada segmento. As pausas entre aulas são os intervalos. O sexto tempo continua opcional por turma.")
+    seg_h = st.selectbox("Segmento e turno", list(horarios_configurados()), key="seg_horario")
+    tabela_h = pd.DataFrame(horarios_configurados()[seg_h])
+    edit_h = st.data_editor(tabela_h, hide_index=True, disabled=["aula"], key="horarios_"+seg_h,
+        column_config={"aula":"Tempo","inicio":"Início (HH:MM)","fim":"Fim (HH:MM)"})
+    if st.button("Salvar horários do segmento"):
+        try:
+            novo = dict(horarios_configurados())
+            novo[seg_h] = edit_h.to_dict("records")
+            st.session_state.horarios_segmentos = validar_horarios_segmentos(novo)
+            ok, msg = salvar_em_disco()
+            if ok:
+                st.success(msg)
+            if not st.session_state.grade_gerada_df.empty:
+                st.warning("A grade existente não foi recalculada. Gere outra grade quando desejar.")
+        except ValueError as exc:
+            st.error(str(exc))
+    aulas_h = horarios_configurados()[seg_h]
+    pausas = [f"{a['fim']}–{b['inicio']}" for a,b in zip(aulas_h,aulas_h[1:]) if time_to_min(b["inicio"]) > time_to_min(a["fim"])]
+    st.caption("Intervalos configurados: " + (", ".join(pausas) or "nenhum"))
+    st.divider()
     regras = st.session_state.regras
     with st.form("regras_form"):
         coord = st.number_input("Coordenação semanal por docente (minutos)", 0, 600, int(regras["coordenacao_min"]), step=5)
