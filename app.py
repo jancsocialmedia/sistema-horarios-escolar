@@ -956,6 +956,7 @@ with st.sidebar:
             "Acompanhamentos pedagógicos",
             "Escolinhas culturais e esportivas",
             "Geração da grade regular",
+            "Consulta de horários",
             "Impressão e relatórios"
         ]
     )
@@ -1429,6 +1430,78 @@ elif modulo == "Geração da grade regular":
 # ==============================================================================
 # MÓDULO 7: IMPRESSÃO DUPLA PARA PORTAS DAS SALAS (PDF)
 # ==============================================================================
+elif modulo == "Consulta de horários":
+    st.title("Consulta de horários")
+    st.caption("Visualize a grade oficial sem recalcular ou modificar os dados.")
+    tipo = st.radio("Consultar por", ["Turma","Professor","Sala"], horizontal=True, key="consulta_tipo")
+    base = st.session_state.grade_gerada_df.copy()
+    cad = {"Turma":st.session_state.turmas_df["Turma"],"Professor":st.session_state.professores_df["Professor"],"Sala":st.session_state.turmas_df["Sala"]}
+    opcoes = sorted({str(v).strip() for v in cad[tipo].dropna() if str(v).strip()} | {str(v).strip() for v in base[tipo].dropna() if str(v).strip()})
+    if not opcoes:
+        st.info("Cadastre os dados institucionais para consultar os horários.")
+    else:
+        escolhido = st.selectbox("Selecionar " + tipo.lower(), opcoes, key="consulta_"+tipo)
+        grade = base[base[tipo].astype(str).str.strip() == escolhido].copy()
+        st.caption("Grade oficial gerada em: " + str(st.session_state.ultima_geracao or "ainda não gerada"))
+        eventos = []
+        for _, linha in grade.iterrows():
+            try:
+                ini, fim = [t.strip() for t in str(linha["Horario"]).split(" - ",1)]
+                if not 0 <= time_to_min(ini) < time_to_min(fim) <= 1440:
+                    raise ValueError()
+                eventos.append({"Dia":linha["Dia"],"Inicio":ini,"Fim":fim,"Disciplina":str(linha["Disciplina"]),"Turma":str(linha["Turma"]),"Professor":str(linha["Professor"]),"Sala":str(linha["Sala"]),"Tipo":"Aula regular"})
+            except Exception:
+                st.warning("Uma linha da grade possui horário inválido e não foi exibida.")
+        if tipo == "Professor" and st.checkbox("Incluir acompanhamentos, escolinhas e coordenação cadastrados", value=True):
+            for chave, rotulo, campo in [("plantoes_df","Acompanhamento","Disciplina"),("escolinhas_df","Escolinha","Modalidade"),("coordenacao_df","Coordenação",None)]:
+                for _, linha in st.session_state[chave].iterrows():
+                    if str(linha.get("Professor","")).strip() != escolhido:
+                        continue
+                    try:
+                        ini, fim = str(linha["Inicio"]),str(linha["Fim"])
+                        if not 0 <= time_to_min(ini) < time_to_min(fim) <= 1440:
+                            raise ValueError()
+                        for dia in str(linha["Dia"]).split(","):
+                            dia = dia.strip()
+                            if dia in DIAS_SEMANA:
+                                eventos.append({"Dia":dia,"Inicio":ini,"Fim":fim,"Disciplina":str(linha.get(campo,rotulo)) if campo else rotulo,"Turma":str(linha.get("Series_Atendidas","")),"Professor":escolhido,"Sala":str(linha.get("Unidade","")),"Tipo":rotulo})
+                    except Exception:
+                        st.warning("Uma atividade cadastrada possui horário inválido.")
+        if not eventos:
+            st.info("Nenhum horário disponível para esta seleção. Gere a grade regular para visualizar as aulas.")
+        else:
+            df_eventos = pd.DataFrame(eventos).drop_duplicates()
+            horarios = sorted({(e["Inicio"],e["Fim"]) for e in eventos},key=lambda p:(time_to_min(p[0]),time_to_min(p[1])))
+            regulares = df_eventos[df_eventos["Tipo"]=="Aula regular"]
+            c = st.columns(3)
+            c[0].metric("Aulas regulares",len(regulares))
+            c[1].metric("Outras atividades",len(df_eventos)-len(regulares))
+            c[2].metric("Dias com atividades",df_eventos["Dia"].nunique())
+            paleta = ["#DBEAFE","#DCFCE7","#FEF3C7","#F3E8FF","#FCE7F3","#CFFAFE","#FFE4D6","#E2E8F0"]
+            h = ['<div style="overflow-x:auto"><table style="border-collapse:collapse;width:100%;min-width:720px;font-size:13px"><thead><tr><th style="padding:10px;border:1px solid #CBD5E1">Horário</th>']
+            for dia in DIAS_SEMANA:
+                h.append('<th style="padding:10px;border:1px solid #CBD5E1">'+html.escape(dia)+'</th>')
+            h.append('</tr></thead><tbody>')
+            for ini,fim in horarios:
+                h.append('<tr><th style="padding:8px;white-space:nowrap;border:1px solid #CBD5E1">'+html.escape(ini+'–'+fim)+'</th>')
+                for dia in DIAS_SEMANA:
+                    itens = df_eventos[(df_eventos["Dia"]==dia)&(df_eventos["Inicio"]==ini)&(df_eventos["Fim"]==fim)]
+                    h.append('<td style="border:1px solid #CBD5E1;padding:4px;vertical-align:top;min-width:110px">')
+                    for _, e in itens.iterrows():
+                        cor = paleta[sum(ord(ch) for ch in e["Disciplina"])%len(paleta)]
+                        detalhe = " · ".join(str(e[k]) for k in ("Turma","Professor","Sala") if k != tipo and str(e[k]).strip())
+                        h.append('<div style="background:'+cor+';color:#172033;border-radius:5px;padding:7px;margin:2px 0;overflow-wrap:anywhere"><strong>'+html.escape(e["Disciplina"])+'</strong><br>'+html.escape(detalhe)+'<br><small>'+html.escape(e["Tipo"])+'</small></div>')
+                    if itens.empty:
+                        h.append('<span style="opacity:.5">—</span>')
+                    h.append('</td>')
+                h.append('</tr>')
+            h.append('</tbody></table></div>')
+            st.markdown("".join(h),unsafe_allow_html=True)
+            st.caption("As linhas representam intervalos reais de início e fim, inclusive quando os segmentos têm esquemas diferentes. Espaços vazios não significam necessariamente disponibilidade.")
+            st.download_button("Baixar consulta em Excel",gerar_excel_bytes({"Horario":df_eventos}),file_name="consulta_horario.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            with st.expander("Ver registros detalhados"):
+                st.dataframe(df_eventos,hide_index=True)
+
 elif modulo == "Impressão e relatórios":
     st.subheader("🖨️ Impressão Dupla para Portas das Salas (PDF A4)")
     st.write("Gera um arquivo PDF A4 por sala física com o timbre da escola, exibindo o horário da turma da **Manhã na parte superior** e o da turma da **Tarde na parte inferior** da mesma folha.")
