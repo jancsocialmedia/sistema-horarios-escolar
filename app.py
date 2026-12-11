@@ -11,19 +11,6 @@ from datetime import datetime
 # ==============================================================================
 # 1. CONFIGURAÇÃO DA PÁGINA E ESTADO INICIAL (SESSION STATE)
 # ==============================================================================
-# GATILHO DE CUSTOMIZAÇÃO FUTURA (PARA QUEM FOR OPERAR / EXPANDIR O SISTEMA)
-# ==============================================================================
-# Como usar este gatilho sem perder o que já foi implementado:
-# 1. Identidade White Label: edite `st.session_state.brand` em `init_session_state()`
-#    ou preencha direto na tela "1. Identidade Visual (White Label)".
-# 2. Dados iniciais vazios vs. modelo: altere `MODO_INICIAL_VAZIO = True` abaixo
-#    se quiser que uma nova empresa comece com tabelas zeradas, mantendo `False`
-#    para preservar os dados de exemplo/piloto já configurados.
-# 3. Novas regras ou integrações: adicione funções auxiliares acima de
-#    `init_session_state()` e conecte no menu lateral ou no `salvar_em_disco()`.
-MODO_INICIAL_VAZIO = False
-
-# ==============================================================================
 st.set_page_config(
     page_title="Sistema de Horários Escolares - White Label",
     page_icon="📅",
@@ -114,14 +101,14 @@ LISTA_PROFESSORES_PILOTO = [
 def init_session_state():
     if "brand" not in st.session_state:
         st.session_state.brand = {
-            "escola_nome": "",
-            "subtitulo": "",
-            "cor_primaria": "#1F3A5F",
-            "cor_secundaria": "#2E5B88",
-            "cor_destaque": "#F2B705",
+            "escola_nome": "Colégio Rogacionista - Base Física II / Unidade Brasília",
+            "subtitulo": "Coordenação Pedagógica • Grade Horária Oficial",
+            "cor_primaria": "#990000",
+            "cor_secundaria": "#DC4900",
+            "cor_destaque": "#FEC600",
             "logo_bytes": None,
             "licenca_ativa": True,
-            "plano": ""
+            "plano": "Anual Pro (Hotmart)"
         }
 
     if "turmas_df" not in st.session_state:
@@ -166,7 +153,6 @@ def init_session_state():
         ])
 
     if "matriz_df" not in st.session_state:
-        # Matriz inicial pré-carregada com exemplos reais para demonstração e edição imediata
         matriz_exemplo = [
             {"Turma": "6º A", "Disciplina": "MAT", "Professor": "Patrícia", "Aulas_Semana": 5},
             {"Turma": "6º A", "Disciplina": "POR", "Professor": "Fernanda", "Aulas_Semana": 5},
@@ -197,7 +183,6 @@ def init_session_state():
 
     if "plantoes_df" not in st.session_state:
         st.session_state.plantoes_df = pd.DataFrame([
-            # Exemplos reais fornecidos
             {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "DG",  "Professor": "Patrícia",       "Dia": "Terça",  "Inicio": "09:20", "Fim": "10:10"},
             {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "ING", "Professor": "Alessandra",     "Dia": "Quarta", "Inicio": "08:10", "Fim": "09:00"},
             {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "POR", "Professor": "Fernanda",       "Dia": "Terça",  "Inicio": "08:10", "Fim": "09:00"},
@@ -364,8 +349,7 @@ class PDFRelatorioGeral(FPDF):
         self.set_xy(14, 11)
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 10)
-        inst = self.brand["escola_nome"].strip() or "Instituicao de Ensino"
-        self.cell(0, 6, f"{inst} - {self.titulo_rel}", ln=True)
+        self.cell(0, 6, f"{self.brand['escola_nome']} - {self.titulo_rel}", ln=True)
         self.ln(4)
 
 def gerar_pdf_tabela_bytes(titulo_rel, df):
@@ -471,13 +455,11 @@ def validar_conflitos_plantoes(df_plantoes):
             s1, e1 = time_to_min(p1["Inicio"]), time_to_min(p1["Fim"])
             s2, e2 = time_to_min(p2["Inicio"]), time_to_min(p2["Fim"])
             if intervals_overlap(s1, e1, s2, e2):
-                # Verifica choque de professor
                 if p1["Professor"] == p2["Professor"]:
                     conflitos.append(
                         f"Choque de Professor ({p1['Professor']}) na {p1['Dia']}: "
                         f"{p1['Disciplina']} ({p1['Inicio']}-{p1['Fim']}) x {p2['Disciplina']} ({p2['Inicio']}-{p2['Fim']})."
                     )
-                # Verifica mesma série atendida
                 series1 = {s.strip() for s in str(p1["Series_Atendidas"]).split(",") if s.strip()}
                 series2 = {s.strip() for s in str(p2["Series_Atendidas"]).split(",") if s.strip()}
                 intersec = series1.intersection(series2)
@@ -530,12 +512,10 @@ def gerar_grade_ortools():
     plantoes_df = st.session_state.plantoes_df
     escolinhas_df = st.session_state.escolinhas_df
 
-    # 1. Mapear slots disponíveis por turma
     slots_por_turma = {}
     for _, row in turmas_df.iterrows():
         slots_por_turma[row["Turma"]] = obter_slots_ativos_turma(row)
 
-    # 2. Mapear compromissos fixos dos professores (Plantões + Escolinhas) em minutos
     compromissos_prof = {p: [] for p in profs_df.index}
     for _, r in plantoes_df.iterrows():
         p = r["Professor"]
@@ -546,7 +526,6 @@ def gerar_grade_ortools():
         if p in compromissos_prof:
             compromissos_prof[p].append((r["Dia"], time_to_min(r["Inicio"]), time_to_min(r["Fim"])))
 
-    # 3. Criar variáveis booleanas x[(idx_matriz, idx_slot)]
     x = {}
     alocacoes_por_turma_slot = {}
     alocacoes_por_prof = {p: [] for p in profs_df.index}
@@ -562,14 +541,12 @@ def gerar_grade_ortools():
         vars_desta_linha = []
 
         for s_idx, slot in enumerate(t_slots):
-            # Verifica bloqueio de turno do professor
             if prof in profs_df.index:
                 if slot["Turno"] == "Manhã" and profs_df.loc[prof, "Bloqueio_Manha"]:
                     continue
                 if slot["Turno"] == "Tarde" and profs_df.loc[prof, "Bloqueio_Tarde"]:
                     continue
 
-            # Verifica choque com Plantão ou Escolinha do professor no Relógio Único
             choque_fixo = False
             for (c_dia, c_ini, c_fim) in compromissos_prof.get(prof, []):
                 if c_dia == slot["Dia"] and intervals_overlap(slot["Min_Ini"], slot["Min_Fim"], c_ini, c_fim):
@@ -586,16 +563,13 @@ def gerar_grade_ortools():
             if prof in alocacoes_por_prof:
                 alocacoes_por_prof[prof].append((slot, var))
 
-        # Exigir cumprimento da carga semanal da disciplina na turma
         if len(vars_desta_linha) < qtd_aulas:
             return None, f"Impossível alocar {m_row['Disciplina']} ({prof}) na {turma}: precisa de {qtd_aulas} aulas, mas só há {len(vars_desta_linha)} horários livres compatíveis."
         model.Add(sum(vars_desta_linha) == qtd_aulas)
 
-    # 4. Restrição: No máximo 1 aula por slot em cada turma
     for (turma, s_idx), v_list in alocacoes_por_turma_slot.items():
         model.Add(sum(v_list) <= 1)
 
-    # 5. Restrição de Relógio Único para Professores (cruzamento exato de minutos)
     for prof, lista_slot_var in alocacoes_por_prof.items():
         n = len(lista_slot_var)
         for i in range(n):
@@ -606,7 +580,6 @@ def gerar_grade_ortools():
                     if intervals_overlap(slot1["Min_Ini"], slot1["Min_Fim"], slot2["Min_Ini"], slot2["Min_Fim"]):
                         model.Add(var1 + var2 <= 1)
 
-        # Limite diário de aulas do professor
         if prof in profs_df.index:
             max_dia = int(profs_df.loc[prof, "Max_Aulas_Dia"])
             for dia in DIAS_SEMANA:
@@ -614,15 +587,13 @@ def gerar_grade_ortools():
                 if vars_dia:
                     model.Add(sum(vars_dia) <= max_dia)
 
-    # 6. Resolver
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 15.0
     status = solver.Solve(model)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return None, "O otimizador não encontrou combinação sem choques. Verifique bloqueios de turno ou excesso de carga."
+        return None, "O otimizador não encontrou combinação sem choque. Verifique bloqueios de turno ou excesso de carga."
 
-    # Montar DataFrame resultado
     resultado = []
     for (m_idx, s_idx), var in x.items():
         if solver.Value(var) == 1:
@@ -645,10 +616,6 @@ def gerar_grade_ortools():
 # ==============================================================================
 # 4. GERADOR DE PDF A4 DUPLO PARA PORTAS DAS SALAS (MANHÃ + TARDE)
 # ==============================================================================
-def hex_to_rgb(hex_color):
-    hex_color = hex_color.lstrip("#")
-    return tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-
 class PDFPortaSala(FPDF):
     def __init__(self, brand_cfg):
         super().__init__(orientation="P", unit="mm", format="A4")
@@ -658,14 +625,11 @@ class PDFPortaSala(FPDF):
         self.c_dest = hex_to_rgb(brand_cfg["cor_destaque"])
 
     def desenhar_cabecalho_institucional(self, sala_nome):
-        # Faixa superior primária
         self.set_fill_color(*self.c_prim)
         self.rect(10, 8, 190, 20, style="F")
-        # Filete destaque
         self.set_fill_color(*self.c_dest)
         self.rect(10, 28, 190, 2, style="F")
 
-        # Logo se existir
         x_text = 14
         if self.brand.get("logo_bytes"):
             try:
@@ -678,15 +642,12 @@ class PDFPortaSala(FPDF):
         self.set_xy(x_text, 10)
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 12)
-        nome_pdf = self.brand["escola_nome"].strip() or "Instituicao de Ensino"
-        sub_pdf = self.brand["subtitulo"].strip()
-        self.cell(125, 6, nome_pdf[:55], ln=True)
+        self.cell(125, 6, self.brand["escola_nome"][:55], ln=True)
 
         self.set_x(x_text)
         self.set_font("Helvetica", "", 9)
-        self.cell(125, 5, sub_pdf[:65], ln=False)
+        self.cell(125, 5, self.brand["subtitulo"][:65], ln=False)
 
-        # Badge da Sala à direita
         self.set_xy(155, 11)
         self.set_fill_color(*self.c_dest)
         self.set_text_color(20, 20, 20)
@@ -705,13 +666,11 @@ class PDFPortaSala(FPDF):
         turma_nome = turma_row["Turma"]
         seg = turma_row["Segmento"]
 
-        # Barra de título do turno
         self.set_fill_color(*self.c_sec)
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 10)
         self.cell(190, 8, f"  {titulo_turno.upper()}  |  TURMA: {turma_nome} ({seg})", border=0, ln=True, fill=True)
 
-        # Cabeçalho da tabela
         col_widths = [28, 32.4, 32.4, 32.4, 32.4, 32.4]
         headers = ["Horário"] + DIAS_SEMANA
         self.set_x(10)
@@ -722,7 +681,6 @@ class PDFPortaSala(FPDF):
             self.cell(w, 7, h, border=1, align="C", fill=True)
         self.ln()
 
-        # Linhas de aulas
         slots_seg = SLOTS_DEFINICAO[seg]
         dias_6 = [d.strip() for d in str(turma_row["Dias_6_Aula"]).split(",") if d.strip()]
 
@@ -745,7 +703,6 @@ class PDFPortaSala(FPDF):
                     self.set_font("Helvetica", "I", 7.5)
                     self.cell(col_widths[idx_d + 1], 15, "Saída", border=1, align="C", fill=True)
                 else:
-                    # Busca disciplina na grade gerada
                     celula_disc = "---"
                     celula_prof = ""
                     if not grade_df.empty:
@@ -786,17 +743,11 @@ def gerar_pdf_salas_bytes(salas_selecionadas):
         t_tarde = turmas_df[(turmas_df["Sala"] == sala) & (turmas_df["Turno"] == "Tarde")]
         row_t = t_tarde.iloc[0] if not t_tarde.empty else None
 
-        # Bloco Superior: Manhã
         pdf.desenhar_bloco_turno(35, "Turno Matutino (Manhã)", row_m, grade_df)
-
-        # Linha pontilhada divisória no meio da folha A4
         pdf.set_draw_color(180, 180, 180)
         pdf.line(10, 152, 200, 152)
-
-        # Bloco Inferior: Tarde
         pdf.desenhar_bloco_turno(158, "Turno Vespertino (Tarde)", row_t, grade_df)
 
-        # Rodapé
         pdf.set_xy(10, 282)
         pdf.set_font("Helvetica", "I", 7.5)
         pdf.set_text_color(110, 110, 110)
@@ -807,24 +758,18 @@ def gerar_pdf_salas_bytes(salas_selecionadas):
 # ==============================================================================
 # 5. CABEÇALHO PRINCIPAL E NAVEGAÇÃO LATERAL (7 MÓDULOS)
 # ==============================================================================
-nome_exibicao = b["escola_nome"].strip() or "Nome da Instituição / Unidade"
-sub_exibicao = b["subtitulo"].strip() or "Subtítulo do Cabeçalho"
-
-col_logo, col_title = st.columns([1.45, 5.55], vertical_alignment="center")
+col_logo, col_title = st.columns([1, 6])
 with col_logo:
     if st.session_state.brand["logo_bytes"]:
-        st.image(st.session_state.brand["logo_bytes"], use_container_width=True)
+        st.image(st.session_state.brand["logo_bytes"], width=95)
     else:
-        st.markdown(
-            f"<div style='background:{b['cor_primaria']};color:{b['cor_destaque']};min-height:92px;display:flex;align-items:center;justify-content:center;border-radius:10px;text-align:center;font-weight:bold;font-size:1.1rem;padding:12px;'>SUA LOGO</div>",
-            unsafe_allow_html=True,
-        )
+        st.markdown(f"<div style='background:{b['cor_primaria']};color:{b['cor_destaque']};padding:18px;border-radius:10px;text-align:center;font-weight:bold;font-size:1.3rem;'>LOGO</div>", unsafe_allow_html=True)
 
 with col_title:
     st.markdown(f"""
-    <div class="header-box" style="margin-bottom:0; min-height:92px; display:flex; flex-direction:column; justify-content:center;">
-        <h1>{nome_exibicao}</h1>
-        <p>{sub_exibicao}</p>
+    <div class="header-box">
+        <h1>{b['escola_nome']}</h1>
+        <p>{b['subtitulo']} &nbsp;|&nbsp; <span class="badge-destaque">{b['plano']}</span></p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -862,6 +807,7 @@ with st.sidebar:
         except Exception as e:
             st.error(f"Erro ao restaurar backup: {e}")
     st.divider()
+    st.caption("🔒 **Status da Assinatura:** Ativa")
     st.caption("🕒 **Relógio Único:** 07:20 às 18:40 (Cruzamento exato de intervalos).")
 
 # ==============================================================================
@@ -873,16 +819,8 @@ if modulo == "1. Identidade Visual (White Label)":
 
     c1, c2 = st.columns([2, 1])
     with c1:
-        novo_nome = st.text_input(
-            "Nome da Instituição / Unidade:",
-            value=st.session_state.brand["escola_nome"],
-            placeholder="Digite o nome da instituição ou unidade"
-        )
-        novo_sub = st.text_input(
-            "Subtítulo do Cabeçalho:",
-            value=st.session_state.brand["subtitulo"],
-            placeholder="Digite o subtítulo institucional"
-        )
+        novo_nome = st.text_input("Nome da Instituição / Unidade:", value=st.session_state.brand["escola_nome"])
+        novo_sub = st.text_input("Subtítulo do Cabeçalho:", value=st.session_state.brand["subtitulo"])
 
         cc1, cc2, cc3 = st.columns(3)
         with cc1:
@@ -893,11 +831,10 @@ if modulo == "1. Identidade Visual (White Label)":
             c_dest = st.color_picker("Cor Destaque", value=st.session_state.brand["cor_destaque"])
 
     with c2:
-        logo_up = st.file_uploader("Logomarca da Instituição (PNG ou JPG)", type=["png", "jpg", "jpeg"])
+        logo_up = st.file_uploader("Logomarca da Escola (PNG ou JPG)", type=["png", "jpg", "jpeg"])
         if logo_up is not None:
             st.session_state.brand["logo_bytes"] = logo_up.read()
-        if st.session_state.brand["logo_bytes"] is not None:
-            st.image(st.session_state.brand["logo_bytes"], use_container_width=True, caption="Pré-visualização proporcional")
+            st.image(st.session_state.brand["logo_bytes"], width=140, caption="Pré-visualização")
 
     if st.button("💾 Salvar Identidade Visual", type="primary"):
         st.session_state.brand["escola_nome"] = novo_nome
@@ -908,15 +845,6 @@ if modulo == "1. Identidade Visual (White Label)":
         _, msg_s = salvar_em_disco()
         st.success(f"Identidade visual atualizada! ({msg_s})")
         st.rerun()
-
-    st.divider()
-    with st.expander("🛠️ Gatilho de Padronização para Próximas Empresas / Equipe Técnica"):
-        st.markdown("""
-        - **Campos em branco prontos:** Nome da instituição, subtítulo e plano já estão padronizados sem `"Hotmart"` e sem texto fixo obrigatório.
-        - **Logomarca proporcional:** O cabeçalho já utiliza coluna proporcional com `use_container_width=True` e alinhamento vertical centralizado.
-        - **Ponto de extensão no código:** Localize `MODO_INICIAL_VAZIO` e `init_session_state()` no código para definir se novas empresas iniciam com cadastros vazios ou com a base modelo já salva.
-        - **Segurança dos dados:** Use **Baixar Backup (.json)** na barra lateral antes de testar novas alterações ou repassar o sistema a outra pessoa.
-        """)
 
 # ==============================================================================
 # MÓDULO 2: TURMAS E SALAS FÍSICAS
@@ -1097,6 +1025,7 @@ elif modulo == "5. Escolinhas e Google Forms":
                 else:
                     df_up = pd.read_excel(arq_inscritos)
                 st.session_state.inscritos_escolinhas_df = df_up
+                salvar_em_disco()
                 st.success(f"Importados {len(df_up)} registros com sucesso!")
             except Exception as e:
                 st.error(f"Erro ao ler arquivo: {e}")
