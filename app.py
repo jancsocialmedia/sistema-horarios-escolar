@@ -69,6 +69,8 @@ SCHEMAS = {
     "plantoes_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim"],
     "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico"],
     "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
+    "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
+    "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
 }
 def init_session_state():
@@ -83,6 +85,8 @@ def init_session_state():
     for key, cols in SCHEMAS.items():
         if key not in st.session_state:
             st.session_state[key] = pd.DataFrame(columns=cols)
+    if "regras" not in st.session_state:
+        st.session_state.regras = {"coordenacao_min": 60, "intervalo_min": 90, "bloquear_extensao": False}
     if "ultima_geracao" not in st.session_state:
         st.session_state.ultima_geracao = None
 
@@ -107,6 +111,9 @@ def serializar_estado_json():
         "inscritos_escolinhas_df": st.session_state.inscritos_escolinhas_df.to_dict(orient="records"),
         "grade_gerada_df": st.session_state.grade_gerada_df.to_dict(orient="records"),
         "ultima_geracao": st.session_state.ultima_geracao,
+        "regras": st.session_state.regras,
+        "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
+        "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
@@ -119,9 +126,11 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
-    for key in ["turmas_df", "professores_df", "matriz_df", "plantoes_df", "escolinhas_df", "inscritos_escolinhas_df", "grade_gerada_df"]:
+    for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
             st.session_state[key] = pd.DataFrame(data[key]) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
+    if isinstance(data.get("regras"), dict):
+        st.session_state.regras.update(data["regras"])
     if "ultima_geracao" in data:
         st.session_state.ultima_geracao = data["ultima_geracao"]
 
@@ -208,7 +217,7 @@ def gerar_pdf_tabela_bytes(titulo_rel, df):
         pdf.cell(col_w, 7, str(c)[:24], border=1, align="C", fill=True)
     pdf.ln()
     pdf.set_font("Helvetica", "", 7.5)
-    for _, row in df.head(120).iterrows():
+    for _, row in df.iterrows():
         for c in cols:
             val = str(row[c]) if pd.notna(row[c]) else ""
             pdf.cell(col_w, 6, val[:26], border=1, align="C")
@@ -389,7 +398,7 @@ def gerar_grade_ortools():
         slots = obter_slots_ativos_turma(row)
         if row["Segmento"].endswith(row["Turno"]) is False:
             return None, f"Turno incompatível com o segmento da turma {row['Turma']}."
-        if row["Turno"] == "Tarde" and any(sl["Dia"] in ("Segunda", "Sexta") and sl["Aula"] == "6ª Aula" for sl in slots):
+        if st.session_state.regras["bloquear_extensao"] and row["Turno"] == "Tarde" and any(sl["Dia"] in ("Segunda", "Sexta") and sl["Aula"] == "6ª Aula" for sl in slots):
             return None, f"Revise os dias estendidos da turma {row['Turma']}: segunda e sexta não têm sexta aula neste modelo."
         slots_por_turma[row["Turma"]] = slots
     for turma, slots in slots_por_turma.items():
@@ -407,6 +416,26 @@ def gerar_grade_ortools():
         if p in compromissos_prof:
             compromissos_prof[p].append((r["Dia"], time_to_min(r["Inicio"]), time_to_min(r["Fim"])))
 
+    # Bloqueios individuais e coordenação semanal cadastrada.
+    coord_min = {p: 0 for p in profs_df.index}
+    for chave in ("disponibilidade_df", "coordenacao_df"):
+        for _, linha in st.session_state[chave].iterrows():
+            p, dia = linha["Professor"], linha["Dia"]
+            try:
+                ini, fim = time_to_min(str(linha["Inicio"])), time_to_min(str(linha["Fim"]))
+                if not (0 <= ini < fim <= 1440) or p not in compromissos_prof or dia not in DIAS_SEMANA:
+                    raise ValueError()
+            except Exception:
+                return None, f"Revise professor, dia e horário em {chave}."
+            if chave == "coordenacao_df":
+                if any(d == dia and intervals_overlap(ini, fim, a, b) for d,a,b in compromissos_prof[p]):
+                    return None, f"Coordenação em conflito: {p}, {dia}."
+                coord_min[p] += fim - ini
+            compromissos_prof[p].append((dia, ini, fim))
+    exigido = int(st.session_state.regras["coordenacao_min"])
+    faltam = [p for p in set(matriz_df["Professor"]) if coord_min[p] < exigido]
+    if faltam:
+        return None, "Coordenação semanal insuficiente: " + ", ".join(sorted(faltam))
     x = {}
     alocacoes_por_turma_slot = {}
     alocacoes_por_sala = {}
@@ -470,7 +499,7 @@ def gerar_grade_ortools():
                         model.Add(var1 + var2 <= 1)
                     elif slot1["Turno"] != slot2["Turno"]:
                         manha, tarde = (slot1, slot2) if slot1["Turno"] == "Manhã" else (slot2, slot1)
-                        if manha["Min_Fim"] == 760 and tarde["Min_Ini"] < 850:
+                        if tarde["Min_Ini"] - manha["Min_Fim"] < int(st.session_state.regras["intervalo_min"]):
                             model.Add(var1 + var2 <= 1)
 
         if prof in profs_df.index:
@@ -679,6 +708,8 @@ with st.sidebar:
             "3. Professores e Carga Horária",
             "4. Plantões Pedagógicos",
             "5. Escolinhas e Google Forms",
+            "8. Regras e disponibilidade",
+            "9. Importação de cadastros",
             "6. Grade Regular (Motor + Trava)",
             "7. Impressão Portas das Salas (PDF)"
         ]
@@ -958,6 +989,66 @@ elif modulo == "5. Escolinhas e Google Forms":
 # ==============================================================================
 # MÓDULO 6: GRADE REGULAR COM TRAVA DE SEGURANÇA
 # ==============================================================================
+elif modulo == "8. Regras e disponibilidade":
+    st.subheader("Regras pedagógicas configuráveis")
+    regras = st.session_state.regras
+    with st.form("regras_form"):
+        coord = st.number_input("Coordenação semanal por docente (minutos)", 0, 600, int(regras["coordenacao_min"]), step=5)
+        intervalo = st.number_input("Intervalo mínimo entre turnos (minutos)", 0, 240, int(regras["intervalo_min"]), step=5)
+        extensao = st.checkbox("Impedir sexta aula vespertina às segundas e sextas", value=bool(regras["bloquear_extensao"]))
+        if st.form_submit_button("Salvar regras"):
+            st.session_state.regras = {"coordenacao_min": coord, "intervalo_min": intervalo, "bloquear_extensao": extensao}
+            st.success("Regras salvas na sessão.")
+    st.caption("Informe os períodos indisponíveis e os horários de coordenação. O motor respeita esses compromissos; a distribuição automática da coordenação ainda não está disponível.")
+    for chave, titulo in [("disponibilidade_df","Bloqueios individuais"),("coordenacao_df","Coordenação semanal")]:
+        st.markdown("#### " + titulo)
+        editado = st.data_editor(st.session_state[chave], num_rows="dynamic", key=chave+"_editor",
+            column_config={"Professor":st.column_config.SelectboxColumn(options=st.session_state.professores_df["Professor"].tolist()), "Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA)})
+        if st.button("Salvar " + titulo, key=chave+"_save"):
+            st.session_state[chave] = editado
+            st.success("Salvo na sessão.")
+
+elif modulo == "9. Importação de cadastros":
+    st.subheader("Importação e exportação de cadastros")
+    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","inscritos_escolinhas_df")}
+    modelo = io.BytesIO()
+    with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
+        for k,v in chaves.items():
+            pd.DataFrame(columns=SCHEMAS[k]).to_excel(writer, sheet_name=v, index=False)
+    st.download_button("Baixar modelo Excel de cadastros", modelo.getvalue(), file_name="modelo_cadastros.xlsx")
+    st.caption("Cada aba preenchida substitui apenas o cadastro correspondente. Abas ausentes são preservadas. Baixe um backup antes de importar.")
+    arquivo = st.file_uploader("Importar planilha Excel", type=["xlsx"], key="cad_xlsx")
+    if arquivo is not None:
+        try:
+            abas = pd.read_excel(arquivo, sheet_name=None, engine="openpyxl")
+            novos = {}
+            erros = []
+            for k,v in chaves.items():
+                if v not in abas:
+                    continue
+                df = abas[v].dropna(how="all")
+                if df.empty:
+                    continue
+                faltam = set(SCHEMAS[k])-set(df.columns)
+                if faltam:
+                    erros.append(v + ": " + ", ".join(sorted(faltam)))
+                else:
+                    novos[k] = df[SCHEMAS[k]].copy()
+            if erros:
+                st.error("Colunas ausentes: " + "; ".join(erros))
+            elif not novos:
+                st.warning("Nenhuma aba reconhecida com registros.")
+            else:
+                for k,df in novos.items():
+                    st.write(f"{chaves[k]}: {len(df)} registros")
+                    st.dataframe(df.head(5), hide_index=True)
+                if st.button("Confirmar substituição dos cadastros"):
+                    for k,df in novos.items():
+                        st.session_state[k] = df
+                    st.success("Importação concluída nesta sessão. Gere um backup.")
+        except Exception as e:
+            st.error(f"Não foi possível importar: {e}")
+
 elif modulo == "6. Grade Regular (Motor + Trava)":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
 
