@@ -4,3 +4,4 @@ ortools
 fpdf2
 openpyxl
 Pillow
+PyMuPDF
