@@ -7,6 +7,7 @@ import html
 import os
 import json
 import base64
+import re
 from datetime import datetime
 
 # ==============================================================================
@@ -18,6 +19,25 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+def ler_calendario_pdf(conteudo, ano):
+    import pymupdf
+    with pymupdf.open(stream=conteudo, filetype="pdf") as doc:
+        texto = "\n".join(p.get_text(sort=True) for p in doc)
+    registros = []
+    # Extrai linhas com datas e descrições; não interpreta cores nem pressupõe suspensão.
+    for linha in texto.splitlines():
+        for m in re.finditer(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\s+([A-Za-zÀ-ÿ][^\n]*)", linha):
+            dia, mes, ano_lido, evento = m.groups()
+            try:
+                data = datetime(int(ano_lido or ano), int(mes), int(dia))
+            except ValueError:
+                continue
+            evento = evento.strip()
+            if evento and len(evento) <= 180:
+                registros.append({"Data": data.strftime("%d/%m/%Y"), "Evento": evento, "Suspender_Aulas": "Não"})
+    df = pd.DataFrame(registros, columns=SCHEMAS["calendario_df"]).drop_duplicates(subset=["Data","Evento"])
+    return df, texto
 
 def datas_suspensas(df):
     datas = set()
@@ -736,16 +756,16 @@ with st.sidebar:
         "Selecione a etapa:",
         [
             "0. Painel geral",
-            "1. Identidade Visual (White Label)",
-            "2. Turmas e Salas Físicas",
-            "3. Professores e Carga Horária",
-            "4. Plantões Pedagógicos",
-            "5. Escolinhas e Google Forms",
-            "8. Regras e disponibilidade",
-            "9. Importação de cadastros",
-            "10. Calendário acadêmico",
-            "6. Grade Regular (Motor + Trava)",
-            "7. Impressão Portas das Salas (PDF)"
+            "1. Identidade visual",
+            "2. Calendário acadêmico",
+            "3. Turmas e salas físicas",
+            "4. Professores e carga horária",
+            "5. Regras e disponibilidade",
+            "6. Acompanhamentos pedagógicos",
+            "7. Escolinhas culturais e esportivas",
+            "8. Importação de cadastros",
+            "9. Geração da grade regular",
+            "10. Impressão e relatórios"
         ]
     )
     st.divider()
@@ -792,7 +812,7 @@ if modulo == "0. Painel geral":
     else:
         st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
 
-elif modulo == "1. Identidade Visual (White Label)":
+elif modulo == "1. Identidade visual":
     st.subheader("🎨 Configuração Institucional White Label")
     st.write("Personalize a logomarca, o cabeçalho e a paleta de 3 cores que serão aplicados em toda a plataforma e nos PDFs das portas das salas.")
 
@@ -836,7 +856,7 @@ elif modulo == "1. Identidade Visual (White Label)":
 # ==============================================================================
 # MÓDULO 2: TURMAS E SALAS FÍSICAS
 # ==============================================================================
-elif modulo == "2. Turmas e Salas Físicas":
+elif modulo == "3. Turmas e salas físicas":
     st.subheader("🏫 Estrutura de Turmas, Turnos e Salas Físicas")
     st.info("Edite diretamente na tabela abaixo o vínculo de cada turma com sua sala física e os dias em que há 6ª aula (estendida).")
 
@@ -871,7 +891,7 @@ elif modulo == "2. Turmas e Salas Físicas":
 # ==============================================================================
 # MÓDULO 3: PROFESSORES E CARGA HORÁRIA
 # ==============================================================================
-elif modulo == "3. Professores e Carga Horária":
+elif modulo == "4. Professores e carga horária":
     st.subheader("👩‍🏫 Corpo Docente, Bloqueios e Carga Horária Consolidada")
 
     tab_cad, tab_carga = st.tabs(["Cadastro e Bloqueios de Turno", "Resumo Total (Regular + Plantões + Escolinhas)"])
@@ -910,7 +930,7 @@ elif modulo == "3. Professores e Carga Horária":
 # ==============================================================================
 # MÓDULO 4: PLANTÕES PEDAGÓGICOS
 # ==============================================================================
-elif modulo == "4. Plantões Pedagógicos":
+elif modulo == "6. Acompanhamentos pedagógicos":
     st.subheader("📚 Plantões Pedagógicos (Acompanhamento o Ano Inteiro)")
     st.markdown("""
     - **Regra de Ouro:** Dois plantões que atendam a **mesma série** nunca podem ocorrer no mesmo dia e horário (permite que o aluno faça sequência de plantões).
@@ -945,7 +965,7 @@ elif modulo == "4. Plantões Pedagógicos":
 # ==============================================================================
 # MÓDULO 5: ESCOLINHAS / OFICINAS E GOOGLE FORMS
 # ==============================================================================
-elif modulo == "5. Escolinhas e Google Forms":
+elif modulo == "7. Escolinhas culturais e esportivas":
     st.subheader("⚽ Escolinhas, Oficinas e Integração com Google Forms")
 
     esc_editadas = st.data_editor(
@@ -1023,7 +1043,7 @@ elif modulo == "5. Escolinhas e Google Forms":
 # ==============================================================================
 # MÓDULO 6: GRADE REGULAR COM TRAVA DE SEGURANÇA
 # ==============================================================================
-elif modulo == "8. Regras e disponibilidade":
+elif modulo == "5. Regras e disponibilidade":
     st.subheader("Regras pedagógicas configuráveis")
     regras = st.session_state.regras
     with st.form("regras_form"):
@@ -1042,7 +1062,7 @@ elif modulo == "8. Regras e disponibilidade":
             st.session_state[chave] = editado
             st.success("Salvo na sessão.")
 
-elif modulo == "9. Importação de cadastros":
+elif modulo == "8. Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
     chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","inscritos_escolinhas_df")}
     modelo = io.BytesIO()
@@ -1083,7 +1103,7 @@ elif modulo == "9. Importação de cadastros":
         except Exception as e:
             st.error(f"Não foi possível importar: {e}")
 
-elif modulo == "6. Grade Regular (Motor + Trava)":
+elif modulo == "9. Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
 
     st.markdown("#### 1. Matriz de Aulas por Turma e Professor")
@@ -1150,7 +1170,7 @@ elif modulo == "6. Grade Regular (Motor + Trava)":
 # ==============================================================================
 # MÓDULO 7: IMPRESSÃO DUPLA PARA PORTAS DAS SALAS (PDF)
 # ==============================================================================
-elif modulo == "7. Impressão Portas das Salas (PDF)":
+elif modulo == "10. Impressão e relatórios":
     st.subheader("🖨️ Impressão Dupla para Portas das Salas (PDF A4)")
     st.write("Gera um arquivo PDF A4 por sala física com o timbre da escola, exibindo o horário da turma da **Manhã na parte superior** e o da turma da **Tarde na parte inferior** da mesma folha.")
 
@@ -1171,7 +1191,7 @@ elif modulo == "7. Impressão Portas das Salas (PDF)":
         )
 
 
-elif modulo == "10. Calendário acadêmico":
+elif modulo == "2. Calendário acadêmico":
     st.subheader("Calendário acadêmico institucional")
     st.info("Cadastre ou importe datas sem aulas regulares. A geração prioriza dias com menos suspensões para disciplinas de uma aula semanal. Eventos não confirmados não devem ser marcados como suspensão.")
     periodo = st.session_state.periodo_letivo
@@ -1189,23 +1209,36 @@ elif modulo == "10. Calendário acadêmico":
     with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
         pd.DataFrame(columns=SCHEMAS["calendario_df"]).to_excel(writer, index=False, sheet_name="Calendario")
     st.download_button("Baixar modelo Excel", modelo.getvalue(), "modelo_calendario.xlsx")
-    arquivo = st.file_uploader("Importar calendário estruturado", type=["xlsx","csv"], key="cal_import")
+    ano_pdf = st.number_input("Ano de referência do calendário", min_value=2000, max_value=2100, value=ini.year if ini else datetime.now().year + 1, step=1)
+    arquivo = st.file_uploader("Importar calendário (PDF, Excel ou CSV)", type=["pdf","xlsx","csv"], key="cal_import")
     if arquivo:
         try:
-            df_import = pd.read_excel(arquivo) if arquivo.name.lower().endswith(".xlsx") else pd.read_csv(arquivo, sep=None, engine="python")
+            if arquivo.name.lower().endswith(".pdf"):
+                df_import, texto_pdf = ler_calendario_pdf(arquivo.getvalue(), ano_pdf)
+                st.warning("Extração preliminar de datas do texto. Confira todas as linhas, datas deslocadas e recessos marcados por cores. Nenhuma suspensão é ativada automaticamente.")
+                with st.expander("Texto extraído do PDF"):
+                    st.text(texto_pdf or "PDF sem texto selecionável.")
+                if df_import.empty:
+                    st.warning("Nenhuma data reconhecida. Use o cadastro manual; PDF digitalizado e cores ainda não são interpretados.")
+            else:
+                df_import = pd.read_excel(arquivo) if arquivo.name.lower().endswith(".xlsx") else pd.read_csv(arquivo, sep=None, engine="python")
             if not set(SCHEMAS["calendario_df"]).issubset(df_import.columns):
                 st.error("Use as colunas Data, Evento e Suspender_Aulas (Sim/Não).")
             else:
                 df_import = df_import[SCHEMAS["calendario_df"]].fillna("")
                 df_import["Data"] = df_import["Data"].map(lambda v: str(v)[:10] if isinstance(v, datetime) else str(v))
-                st.dataframe(df_import, hide_index=True)
-                if st.button("Confirmar importação do calendário"):
-                    st.session_state.calendario_df = df_import
-                    st.success("Calendário importado.")
+                revisado = st.data_editor(df_import, hide_index=True, num_rows="dynamic", key="cal_previa", column_config={"Suspender_Aulas": st.column_config.SelectboxColumn("Suspender aulas?", options=["Sim","Não"])})
+                if st.button("Confirmar importação do calendário", disabled=revisado.empty):
+                    if any(pd.isna(pd.to_datetime(v, errors="coerce", dayfirst=True)) for v in revisado["Data"]):
+                        st.error("Revise as datas antes de confirmar.")
+                    else:
+                        st.session_state.calendario_df = revisado.fillna("")
+                        st.session_state["cal_editor_versao"] = st.session_state.get("cal_editor_versao", 0) + 1
+                        st.success("Calendário importado. Baixe o backup.")
         except Exception as exc:
             st.error(f"Não foi possível ler o calendário: {exc}")
-    st.caption("PDF e imagem: extração automática ainda não disponível nesta versão.")
-    edit = st.data_editor(st.session_state.calendario_df, num_rows="dynamic", hide_index=True, key="cal_editor",
+    st.caption("PDF textual aceito. Recessos indicados apenas por cores e documentos digitalizados exigem conferência manual nesta versão.")
+    edit = st.data_editor(st.session_state.calendario_df, num_rows="dynamic", hide_index=True, key=f"cal_editor_{st.session_state.get('cal_editor_versao', 0)}",
         column_config={"Data": st.column_config.TextColumn("Data (DD/MM/AAAA ou AAAA-MM-DD)"), "Suspender_Aulas": st.column_config.SelectboxColumn("Suspender aulas?", options=["Sim","Não"])})
     if st.button("Salvar eventos"):
         invalidas = [str(v) for v in edit["Data"] if pd.isna(pd.to_datetime(v, errors="coerce", dayfirst=True))]
