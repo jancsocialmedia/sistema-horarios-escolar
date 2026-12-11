@@ -361,9 +361,41 @@ def gerar_grade_ortools():
     plantoes_df = st.session_state.plantoes_df
     escolinhas_df = st.session_state.escolinhas_df
 
+    # Validação antes da resolução: não ignorar referências inválidas.
+    for df, campos, nome in [
+        (turmas_df, ["Turma", "Segmento", "Turno", "Sala"], "Turmas"),
+        (st.session_state.professores_df, ["Professor", "Max_Aulas_Dia"], "Professores"),
+        (matriz_df, ["Turma", "Professor", "Disciplina", "Aulas_Semana"], "Matriz"),
+    ]:
+        for campo in campos:
+            if df[campo].isna().any() or df[campo].astype(str).str.strip().eq("").any():
+                return None, f"{nome}: preencha o campo {campo} em todas as linhas."
+    if turmas_df["Turma"].duplicated().any() or profs_df.index.duplicated().any():
+        return None, "Existem turmas ou professores duplicados."
+    if not set(matriz_df["Turma"]).issubset(set(turmas_df["Turma"])):
+        return None, "A matriz contém turmas não cadastradas."
+    if not set(matriz_df["Professor"]).issubset(set(profs_df.index)):
+        return None, "A matriz contém professores não cadastrados."
+    if not set(turmas_df["Segmento"]).issubset(SLOTS_DEFINICAO):
+        return None, "Há segmentos sem definição de horários."
+    cargas = pd.to_numeric(matriz_df["Aulas_Semana"], errors="coerce")
+    limites = pd.to_numeric(profs_df["Max_Aulas_Dia"], errors="coerce")
+    if cargas.isna().any() or (cargas <= 0).any() or (cargas % 1 != 0).any():
+        return None, "A carga semanal deve ser um número inteiro positivo."
+    if limites.isna().any() or (limites <= 0).any() or (limites % 1 != 0).any():
+        return None, "Informe limites diários inteiros e positivos."
     slots_por_turma = {}
     for _, row in turmas_df.iterrows():
-        slots_por_turma[row["Turma"]] = obter_slots_ativos_turma(row)
+        slots = obter_slots_ativos_turma(row)
+        if row["Segmento"].endswith(row["Turno"]) is False:
+            return None, f"Turno incompatível com o segmento da turma {row['Turma']}."
+        if row["Turno"] == "Tarde" and any(sl["Dia"] in ("Segunda", "Sexta") and sl["Aula"] == "6ª Aula" for sl in slots):
+            return None, f"Revise os dias estendidos da turma {row['Turma']}: segunda e sexta não têm sexta aula neste modelo."
+        slots_por_turma[row["Turma"]] = slots
+    for turma, slots in slots_por_turma.items():
+        carga = int(cargas[matriz_df["Turma"] == turma].sum())
+        if carga != len(slots):
+            return None, f"Matriz incompleta ou excedente: {turma} possui {len(slots)} tempos e {carga} aulas cadastradas."
 
     compromissos_prof = {p: [] for p in profs_df.index}
     for _, r in plantoes_df.iterrows():
@@ -377,6 +409,7 @@ def gerar_grade_ortools():
 
     x = {}
     alocacoes_por_turma_slot = {}
+    alocacoes_por_sala = {}
     alocacoes_por_prof = {p: [] for p in profs_df.index}
 
     for m_idx, m_row in matriz_df.iterrows():
@@ -409,6 +442,7 @@ def gerar_grade_ortools():
             vars_desta_linha.append(var)
 
             alocacoes_por_turma_slot.setdefault((turma, s_idx), []).append(var)
+            alocacoes_por_sala.setdefault((slot["Sala"], slot["Dia"]), []).append((slot, var))
             if prof in alocacoes_por_prof:
                 alocacoes_por_prof[prof].append((slot, var))
 
@@ -419,6 +453,12 @@ def gerar_grade_ortools():
     for (turma, s_idx), v_list in alocacoes_por_turma_slot.items():
         model.Add(sum(v_list) <= 1)
 
+    for ocupacoes in alocacoes_por_sala.values():
+        for i, (s1, v1) in enumerate(ocupacoes):
+            for s2, v2 in ocupacoes[i+1:]:
+                if intervals_overlap(s1["Min_Ini"], s1["Min_Fim"], s2["Min_Ini"], s2["Min_Fim"]):
+                    model.Add(v1 + v2 <= 1)
+
     for prof, lista_slot_var in alocacoes_por_prof.items():
         n = len(lista_slot_var)
         for i in range(n):
@@ -428,6 +468,10 @@ def gerar_grade_ortools():
                 if slot1["Dia"] == slot2["Dia"]:
                     if intervals_overlap(slot1["Min_Ini"], slot1["Min_Fim"], slot2["Min_Ini"], slot2["Min_Fim"]):
                         model.Add(var1 + var2 <= 1)
+                    elif slot1["Turno"] != slot2["Turno"]:
+                        manha, tarde = (slot1, slot2) if slot1["Turno"] == "Manhã" else (slot2, slot1)
+                        if manha["Min_Fim"] == 760 and tarde["Min_Ini"] < 850:
+                            model.Add(var1 + var2 <= 1)
 
         if prof in profs_df.index:
             max_dia = int(profs_df.loc[prof, "Max_Aulas_Dia"])
@@ -440,6 +484,8 @@ def gerar_grade_ortools():
     solver.parameters.max_time_in_seconds = 15.0
     status = solver.Solve(model)
 
+    if status == cp_model.UNKNOWN:
+        return None, "Limite de processamento atingido sem conclusão. Não significa que a grade seja impossível."
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None, "O otimizador não encontrou combinação sem choque. Verifique bloqueios de turno ou excesso de carga."
 
@@ -726,7 +772,7 @@ elif modulo == "1. Identidade Visual (White Label)":
 # MÓDULO 2: TURMAS E SALAS FÍSICAS
 # ==============================================================================
 elif modulo == "2. Turmas e Salas Físicas":
-    st.subheader("🏫 Estrutura de Turmas, Turnos e Salas Físicas (Sala 01 a Sala 20)")
+    st.subheader("🏫 Estrutura de Turmas, Turnos e Salas Físicas")
     st.info("Edite diretamente na tabela abaixo o vínculo de cada turma com sua sala física e os dias em que há 6ª aula (estendida).")
 
     turmas_editadas = st.data_editor(
@@ -736,7 +782,7 @@ elif modulo == "2. Turmas e Salas Físicas":
         column_config={
             "Segmento": st.column_config.SelectboxColumn("Segmento", options=["Fund II Manhã", "Médio Manhã", "Fund II Tarde"], required=True),
             "Turno": st.column_config.SelectboxColumn("Turno", options=["Manhã", "Tarde"], required=True),
-            "Sala": st.column_config.SelectboxColumn("Sala Física", options=[f"Sala {i:02d}" for i in range(1, 26)], required=True),
+            "Sala": st.column_config.TextColumn("Sala Física", required=True),
         }
     )
     if st.button("💾 Salvar Estrutura de Turmas e Salas", type="primary"):
