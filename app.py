@@ -277,10 +277,11 @@ def entrar_workspace():
                 if k not in ("_auth","_workspace"):
                     del st.session_state[k]
             init_session_state()
-            linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao&instituicao_id=eq." + escolhido, token=token)
+            linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao,atualizado_em&instituicao_id=eq." + escolhido, token=token)
             if linhas:
                 restaurar_estado_json(json.dumps(linhas[0]["dados"]))
             st.session_state["_rev"] = linhas[0]["revisao"] if linhas else 0
+            st.session_state["_ultima_gravacao"] = linhas[0]["atualizado_em"] if linhas else None
             st.session_state["_workspace_loaded"] = escolhido
             st.session_state["_saved_state"] = serializar_estado_json()
         st.sidebar.caption("Conectado ao banco privado")
@@ -293,7 +294,7 @@ def salvar_em_disco():
         return True, "Salvo nesta sessão. Baixe um backup para conservar os dados."
     try:
         atual = serializar_estado_json()
-        if atual == st.session_state.get("_saved_state"):
+        if atual == st.session_state.get("_saved_state") and st.session_state.get("_rev", 0) > 0:
             return True, "Sem alterações pendentes."
         # JSON estrito para Postgres; substitui NaN de células vazias por null.
         dados = json.loads(atual, parse_constant=lambda _: None)
@@ -309,6 +310,7 @@ def salvar_em_disco():
         if not linhas:
             raise RuntimeError("Conflito de revisão")
         st.session_state["_rev"] = linhas[0]["revisao"]
+        st.session_state["_ultima_gravacao"] = linhas[0]["atualizado_em"]
         st.session_state["_saved_state"] = atual
         return True, "Salvo no banco de dados."
     except Exception:
@@ -958,31 +960,60 @@ with st.sidebar:
         ]
     )
     st.divider()
-    st.markdown("### 💾 Backup e Restauração")
+    st.markdown("### 💾 Backup e restauração")
     st.caption("Backup de segurança: contém também as duas logomarcas.")
-    if api_config():
-        if st.button("Salvar tudo no banco"):
-            ok, msg = salvar_em_disco()
-            if ok:
-                st.success(msg)
-    else:
+    st.markdown("""<style>
+    .st-key-backup_baixar button {background:#235C70 !important;color:#fff !important;border-color:#235C70 !important;}
+    .st-key-backup_restaurar button:not(:disabled) {background:#B45309 !important;color:#fff !important;border-color:#B45309 !important;}
+    .st-key-backup_gravar button {background:#15803D !important;color:#fff !important;border-color:#15803D !important;}
+    </style>""", unsafe_allow_html=True)
+    if not api_config():
         st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
     st.download_button(
-        label="⬇️ Baixar Backup (.json)",
+        label="⬇️ Baixar backup (.json)",
         data=serializar_estado_json().encode("utf-8"),
         file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
         mime="application/json",
-        use_container_width=True
+        use_container_width=True, key="backup_baixar"
     )
+    st.divider()
     arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json")
-    if arq_backup is not None and st.button("Confirmar restauração"):
-        try:
-            restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
-            salvar_em_disco()
-            st.success("Backup restaurado com sucesso!")
-            st.rerun()
-        except Exception as e:
-            st.error(f"Erro ao restaurar backup: {e}")
+    if arq_backup is not None:
+        st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
+        confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
+        if st.button("Confirmar restauração", disabled=not confirmar, use_container_width=True, key="backup_restaurar"):
+            anterior = serializar_estado_json()
+            try:
+                restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
+            except Exception:
+                restaurar_estado_json(anterior)
+                st.error("Arquivo inválido. O estado anterior foi restaurado.")
+            else:
+                ok, msg = salvar_em_disco()
+                if ok:
+                    st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
+                    st.rerun()
+                else:
+                    st.warning("Backup carregado na sessão, mas não confirmado no banco. Baixe uma cópia antes de sair.")
+    if st.session_state.get("_aviso_backup"):
+        st.success(st.session_state.pop("_aviso_backup"))
+    if api_config():
+        st.divider()
+        if st.button("Salvar tudo no banco", use_container_width=True, key="backup_gravar"):
+            ok, msg = salvar_em_disco()
+            if ok:
+                st.success(msg)
+        ultima = st.session_state.get("_ultima_gravacao")
+        if ultima:
+            try:
+                hora = pd.Timestamp(ultima).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y às %H:%M:%S")
+                st.caption("Última gravação confirmada: " + hora + " (Brasília)")
+            except Exception:
+                st.caption("Última gravação: " + str(ultima))
+        if st.session_state.get("_rev", 0) > 0 and serializar_estado_json() == st.session_state.get("_saved_state"):
+            st.success("Dados sincronizados")
+        else:
+            st.warning("Gravação pendente de confirmação.")
     st.divider()
     st.caption("Ambiente de avaliação • sem assinatura ativa")
     st.caption("🕒 **Relógio Único:** 07:20 às 18:40 (Cruzamento exato de intervalos).")
@@ -992,7 +1023,7 @@ with st.sidebar:
 # ==============================================================================
 if modulo == "Painel geral":
     st.title("Visão geral")
-    st.caption("Ambiente de avaliação • dados por sessão • não inserir dados pessoais reais.")
+    st.caption("Ambiente institucional conectado" if api_config() else "Ambiente temporário • não inserir dados pessoais reais.")
     c = st.columns(4)
     c[0].metric("Turmas", len(st.session_state.turmas_df))
     c[1].metric("Professores", len(st.session_state.professores_df))
@@ -1001,7 +1032,7 @@ if modulo == "Painel geral":
     st.subheader("Preparação da grade")
     for nome, chave in [("Turmas e salas", "turmas_df"), ("Corpo docente", "professores_df"), ("Matriz curricular", "matriz_df")]:
         st.write(nome + (" — preenchido" if not st.session_state[chave].empty else " — pendente"))
-    st.info("Configure os cadastros pelo menu lateral. A geração é manual. A integração com banco de dados e autenticação ainda não está ativa.")
+    st.info("Configure os cadastros pelo menu lateral. A geração da grade é manual. " + ("Os dados são gravados no banco institucional." if api_config() else "Os dados ainda são temporários."))
     st.subheader("Grade atual")
     if st.session_state.grade_gerada_df.empty:
         st.caption("Nenhuma grade gerada nesta sessão.")
