@@ -104,6 +104,7 @@ SCHEMAS = {
     "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico"],
     "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
     "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
+    "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
 }
@@ -176,6 +177,7 @@ def serializar_estado_json():
         "ultima_geracao": st.session_state.ultima_geracao,
         "regras": st.session_state.regras,
         "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
+        "preferencias_df": st.session_state.preferencias_df.to_dict(orient="records"),
         "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
@@ -616,6 +618,19 @@ def gerar_grade_ortools():
     carga_professor = matriz_df.assign(_carga=cargas).groupby("Professor")["_carga"].sum().to_dict()
     por_disciplina_dia = {}
     objetivo_calendario = []
+    objetivo_preferencias = []
+    objetivo_janelas = []
+    preferencias = {p: [] for p in profs_df.index}
+    for _, linha in st.session_state.preferencias_df.iterrows():
+        try:
+            p, dia = linha["Professor"], linha["Dia"]
+            ini, fim = time_to_min(str(linha["Inicio"])), time_to_min(str(linha["Fim"]))
+            peso = int(linha["Peso"])
+            if p not in preferencias or dia not in DIAS_SEMANA or not 0 <= ini < fim <= 1440 or not 1 <= peso <= 5:
+                raise ValueError()
+            preferencias[p].append((dia,ini,fim,peso))
+        except Exception:
+            return None, "Revise os períodos de preferência e seus pesos (1 a 5)."
     perdas = {dia: 0 for dia in DIAS_SEMANA}
     periodo = st.session_state.periodo_letivo
     inicio_cal = pd.to_datetime(periodo.get("inicio"), errors="coerce")
@@ -655,6 +670,9 @@ def gerar_grade_ortools():
 
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
             x[(m_idx, s_idx)] = var
+            for dia_p, ini_p, fim_p, peso_p in preferencias[prof]:
+                if dia_p == slot["Dia"] and intervals_overlap(ini_p,fim_p,slot["Min_Ini"],slot["Min_Fim"]):
+                    objetivo_preferencias.append(peso_p * var)
             vars_desta_linha.append(var)
             por_disciplina_dia.setdefault((turma, m_row["Disciplina"], slot["Dia"]), []).append(var)
             if carga_disciplina[(turma,m_row["Disciplina"])] == 1 or carga_professor[prof] == 1:
@@ -701,8 +719,37 @@ def gerar_grade_ortools():
 
     for lista in por_disciplina_dia.values():
         model.Add(sum(lista) <= 2)
-    if objetivo_calendario:
-        model.Minimize(sum(objetivo_calendario))
+    # Minimiza tempo ocioso entre aulas regulares do mesmo turno.
+    # Não contabiliza como janela o intervalo entre turnos.
+    peso_janela = int(st.session_state.regras.get("peso_janelas", 1))
+    if peso_janela:
+        for prof, alocacoes in alocacoes_por_prof.items():
+            for dia in DIAS_SEMANA:
+                for turno in ("Manhã","Tarde"):
+                    pares = [(sl,v) for sl,v in alocacoes if sl["Dia"] == dia and sl["Turno"] == turno]
+                    if not pares:
+                        continue
+                    ativo = model.NewBoolVar(f"ativo_{prof}_{dia}_{turno}")
+                    model.AddMaxEquality(ativo,[v for sl,v in pares])
+                    inicios, fins = [], []
+                    for sl,v in pares:
+                        a = model.NewIntVar(0,1440,"inicio_cond")
+                        b = model.NewIntVar(0,1440,"fim_cond")
+                        model.Add(a == sl["Min_Ini"]).OnlyEnforceIf(v)
+                        model.Add(a == 1440).OnlyEnforceIf(v.Not())
+                        model.Add(b == sl["Min_Fim"]).OnlyEnforceIf(v)
+                        model.Add(b == 0).OnlyEnforceIf(v.Not())
+                        inicios.append(a)
+                        fins.append(b)
+                    primeiro = model.NewIntVar(0,1440,"primeiro")
+                    ultimo = model.NewIntVar(0,1440,"ultimo")
+                    model.AddMinEquality(primeiro,inicios)
+                    model.AddMaxEquality(ultimo,fins)
+                    janela = model.NewIntVar(0,1440,"janela")
+                    model.Add(janela == ultimo-primeiro-sum((sl["Min_Fim"]-sl["Min_Ini"])*v for sl,v in pares)).OnlyEnforceIf(ativo)
+                    model.Add(janela == 0).OnlyEnforceIf(ativo.Not())
+                    objetivo_janelas.append(janela)
+    model.Minimize(50*sum(objetivo_calendario) + 50*sum(objetivo_preferencias) + peso_janela*sum(objetivo_janelas))
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 15.0
     status = solver.Solve(model)
@@ -729,7 +776,8 @@ def gerar_grade_ortools():
                 "Professor": m_row["Professor"]
             })
 
-    return pd.DataFrame(resultado), "Grade gerada com sucesso pelo motor matemático (0 choques de relógio)."
+    qualidade = "Otimização concluída." if status == cp_model.OPTIMAL else "Solução viável; melhoria adicional pode ser possível."
+    return pd.DataFrame(resultado), "Grade gerada respeitando as restrições modeladas. " + qualidade
 
 # ==============================================================================
 # 4. GERADOR DE PDF A4 DUPLO PARA PORTAS DAS SALAS (MANHÃ + TARDE)
@@ -1220,9 +1268,19 @@ elif modulo == "Regras e disponibilidade":
         coord = st.number_input("Coordenação semanal por docente (minutos)", 0, 600, int(regras["coordenacao_min"]), step=5)
         intervalo = st.number_input("Intervalo mínimo entre turnos (minutos)", 0, 240, int(regras["intervalo_min"]), step=5)
         extensao = st.checkbox("Impedir sexta aula vespertina às segundas e sextas", value=bool(regras["bloquear_extensao"]))
+        peso_janelas = st.slider("Importância da redução de períodos ociosos", 0, 5, int(regras.get("peso_janelas",1)), help="0 desativa; 5 aumenta a prioridade. A métrica inclui pausas dentro do turno, inclusive recreio, nesta versão.")
         if st.form_submit_button("Salvar regras"):
-            st.session_state.regras = {"coordenacao_min": coord, "intervalo_min": intervalo, "bloquear_extensao": extensao}
+            st.session_state.regras = {"coordenacao_min": coord, "intervalo_min": intervalo, "bloquear_extensao": extensao, "peso_janelas": peso_janelas}
             st.success("Regras salvas na sessão.")
+    st.markdown("#### Preferências de disponibilidade")
+    st.caption("Informe horários que o professor prefere evitar. Peso 1 a 5. Não bloqueiam aulas; o motor tenta respeitá-los.")
+    pref = st.data_editor(st.session_state.preferencias_df, num_rows="dynamic", hide_index=True, key="pref_editor",
+        column_config={"Professor":st.column_config.SelectboxColumn(options=st.session_state.professores_df["Professor"].tolist()),"Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA),"Peso":st.column_config.NumberColumn(min_value=1,max_value=5,step=1,default=3)})
+    if st.button("Salvar preferências"):
+        st.session_state.preferencias_df = pref
+        ok, msg = salvar_em_disco()
+        if ok:
+            st.success(msg)
     st.caption("Informe os períodos indisponíveis e os horários de coordenação. O motor respeita esses compromissos; a distribuição automática da coordenação ainda não está disponível.")
     for chave, titulo in [("disponibilidade_df","Bloqueios individuais"),("coordenacao_df","Coordenação semanal")]:
         st.markdown("#### " + titulo)
