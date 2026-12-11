@@ -288,6 +288,7 @@ def entrar_workspace():
             st.session_state["_ultima_gravacao"] = linhas[0]["atualizado_em"] if linhas else None
             st.session_state["_workspace_loaded"] = escolhido
             st.session_state["_saved_state"] = serializar_estado_json()
+        st.session_state["_papel_workspace"] = next(m["papel"] for m in editores if m["instituicao_id"] == escolhido)
         st.sidebar.caption("Conectado ao banco privado")
     except Exception:
         st.error("Não foi possível carregar a instituição com segurança. Tente sair e entrar novamente.")
@@ -961,7 +962,8 @@ with st.sidebar:
             "Escolinhas culturais e esportivas",
             "Geração da grade regular",
             "Consulta de horários",
-            "Impressão e relatórios"
+            "Impressão e relatórios",
+            "Histórico de versões"
         ]
     )
     st.divider()
@@ -999,7 +1001,8 @@ with st.sidebar:
                     st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
                     st.rerun()
                 else:
-                    st.warning("Backup carregado na sessão, mas não confirmado no banco. Baixe uma cópia antes de sair.")
+                    restaurar_estado_json(anterior)
+                    st.error("Restauração não confirmada no banco. Estado anterior mantido na sessão.")
     if st.session_state.get("_aviso_backup"):
         st.success(st.session_state.pop("_aviso_backup"))
     if api_config():
@@ -1643,6 +1646,62 @@ elif modulo == "Consulta de horários":
                 st.download_button("Baixar consulta em Excel",gerar_excel_bytes({"Horario":df_eventos}),file_name="consulta_horario.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 with st.expander("Ver registros detalhados"):
                     st.dataframe(df_eventos,hide_index=True)
+
+elif modulo == "Histórico de versões":
+    st.title("Histórico de versões")
+    st.caption("Cópias automáticas de cada gravação confirmada no banco institucional.")
+    if not api_config() or st.session_state.get("_papel_workspace") != "admin":
+        st.warning("Disponível somente para administradores autenticados.")
+    else:
+        try:
+            inst = st.session_state["_workspace_loaded"]
+            token = token_atual()
+            versoes = api_request("/rest/v1/historico_versoes?select=revisao,atualizado_em,arquivado_em&instituicao_id=eq."+inst+"&order=revisao.desc&limit=100", token=token) or []
+            if not versoes:
+                st.info("Ainda não há versões arquivadas.")
+            else:
+                atual_rev = st.session_state.get("_rev",0)
+                st.metric("Revisão atual da sessão", atual_rev)
+                st.caption("Exibindo até 100 versões mais recentes. Os arquivos não são excluídos por esta tela.")
+                def rotulo_versao(v):
+                    hora = pd.Timestamp(v["atualizado_em"]).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y às %H:%M:%S")
+                    return f"Revisão {v['revisao']} — {hora}" + (" (sessão atual)" if v["revisao"]==atual_rev else "")
+                selecionada = st.selectbox("Escolha uma versão",versoes,format_func=rotulo_versao,key="hist_rev")
+                rev = int(selecionada["revisao"])
+                linhas = api_request("/rest/v1/historico_versoes?select=dados&instituicao_id=eq."+inst+"&revisao=eq."+str(rev),token=token)
+                if not linhas:
+                    st.warning("Versão indisponível.")
+                else:
+                    dados = linhas[0]["dados"]
+                    conteudo = json.dumps(dados,ensure_ascii=False,indent=2,allow_nan=False)
+                    resumo = [{"Cadastro":nome,"Registros":len(dados.get(chave,[]))} for nome,chave in [("Turmas","turmas_df"),("Professores","professores_df"),("Matriz curricular","matriz_df"),("Acompanhamentos","plantoes_df"),("Escolinhas","escolinhas_df"),("Grade histórica","grade_historica_df"),("Grade gerada","grade_gerada_df"),("Calendário","calendario_df")]]
+                    st.dataframe(pd.DataFrame(resumo),hide_index=True,use_container_width=True)
+                    st.download_button("Baixar esta versão (.json)",conteudo.encode("utf-8"),file_name=f"backup_revisao_{rev}.json",mime="application/json",key="hist_download")
+                    if rev != atual_rev:
+                        st.warning("Restaurar uma versão substitui o estado atual. A revisão anterior ficará arquivada; a restauração criará uma nova revisão.")
+                        pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
+                        if pendente:
+                            st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        if not completa:
+                            st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
+                        confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
+                        if st.button("Restaurar versão selecionada",disabled=pendente or not completa or not confirmar,key=f"hist_restore_{rev}"):
+                            anterior = serializar_estado_json()
+                            try:
+                                restaurar_estado_json(conteudo)
+                                ok,msg = salvar_em_disco()
+                                if not ok:
+                                    restaurar_estado_json(anterior)
+                                    st.error("Restauração não confirmada. Estado anterior mantido na sessão. Confira o banco antes de tentar novamente.")
+                                else:
+                                    st.session_state["_aviso_backup"] = f"Revisão {rev} restaurada. " + msg
+                                    st.rerun()
+                            except Exception:
+                                restaurar_estado_json(anterior)
+                                st.error("Não foi possível restaurar esta versão. Estado anterior mantido.")
+        except Exception:
+            st.error("Não foi possível consultar o histórico. Verifique a conexão e as permissões.")
 
 elif modulo == "Impressão e relatórios":
     st.subheader("🖨️ Impressão Dupla para Portas das Salas (PDF A4)")
