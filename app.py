@@ -19,6 +19,15 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+def datas_suspensas(df):
+    datas = set()
+    for _, r in df.iterrows():
+        if str(r.get("Suspender_Aulas", "")).strip().lower() in ("sim", "true", "1", "yes"):
+            d = pd.to_datetime(r.get("Data"), errors="coerce", dayfirst=True)
+            if pd.notna(d):
+                datas.add(d.normalize())
+    return datas
+
 def time_to_min(t_str):
     """Converte 'HH:MM' para minutos absolutos desde 00:00 (Relógio Único)."""
     h, m = map(int, t_str.split(":"))
@@ -63,6 +72,7 @@ SLOTS_DEFINICAO = {
 
 # Cadastros neutros: dados institucionais são importados separadamente.
 SCHEMAS = {
+    "calendario_df": ["Data","Evento","Suspender_Aulas"],
     "turmas_df": ["Turma","Serie","Segmento","Turno","Sala","Dias_6_Aula"],
     "professores_df": ["Professor","Bloqueio_Manha","Bloqueio_Tarde","Max_Aulas_Dia","Observacoes"],
     "matriz_df": ["Turma","Disciplina","Professor","Aulas_Semana"],
@@ -87,6 +97,8 @@ def init_session_state():
             st.session_state[key] = pd.DataFrame(columns=cols)
     if "regras" not in st.session_state:
         st.session_state.regras = {"coordenacao_min": 60, "intervalo_min": 90, "bloquear_extensao": False}
+    if "periodo_letivo" not in st.session_state:
+        st.session_state.periodo_letivo = {"inicio": "", "fim": ""}
     if "ultima_geracao" not in st.session_state:
         st.session_state.ultima_geracao = None
 
@@ -103,6 +115,8 @@ def serializar_estado_json():
     brand_copy["logo_documento_b64"] = base64.b64encode(logo_doc).decode("utf-8") if logo_doc else None
     payload = {
         "brand": brand_copy,
+        "calendario_df": st.session_state.calendario_df.fillna("").to_dict(orient="records"),
+        "periodo_letivo": st.session_state.periodo_letivo,
         "turmas_df": st.session_state.turmas_df.to_dict(orient="records"),
         "professores_df": st.session_state.professores_df.to_dict(orient="records"),
         "matriz_df": st.session_state.matriz_df.to_dict(orient="records"),
@@ -129,6 +143,8 @@ def restaurar_estado_json(json_str):
     for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
             st.session_state[key] = pd.DataFrame(data[key]) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
+    if isinstance(data.get("periodo_letivo"), dict):
+        st.session_state.periodo_letivo.update(data["periodo_letivo"])
     if isinstance(data.get("regras"), dict):
         st.session_state.regras.update(data["regras"])
     if "ultima_geracao" in data:
@@ -437,6 +453,16 @@ def gerar_grade_ortools():
     if faltam:
         return None, "Coordenação semanal insuficiente: " + ", ".join(sorted(faltam))
     x = {}
+    por_disciplina_dia = {}
+    objetivo_calendario = []
+    perdas = {dia: 0 for dia in DIAS_SEMANA}
+    periodo = st.session_state.periodo_letivo
+    inicio_cal = pd.to_datetime(periodo.get("inicio"), errors="coerce")
+    fim_cal = pd.to_datetime(periodo.get("fim"), errors="coerce")
+    if pd.notna(inicio_cal) and pd.notna(fim_cal) and inicio_cal <= fim_cal:
+        for data_cal in datas_suspensas(st.session_state.calendario_df):
+            if inicio_cal <= data_cal <= fim_cal and data_cal.weekday() < 5:
+                perdas[DIAS_SEMANA[data_cal.weekday()]] += 1
     alocacoes_por_turma_slot = {}
     alocacoes_por_sala = {}
     alocacoes_por_prof = {p: [] for p in profs_df.index}
@@ -469,6 +495,9 @@ def gerar_grade_ortools():
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
             x[(m_idx, s_idx)] = var
             vars_desta_linha.append(var)
+            por_disciplina_dia.setdefault((turma, m_row["Disciplina"], slot["Dia"]), []).append(var)
+            if qtd_aulas == 1:
+                objetivo_calendario.append(perdas[slot["Dia"]] * var)
 
             alocacoes_por_turma_slot.setdefault((turma, s_idx), []).append(var)
             alocacoes_por_sala.setdefault((slot["Sala"], slot["Dia"]), []).append((slot, var))
@@ -509,6 +538,10 @@ def gerar_grade_ortools():
                 if vars_dia:
                     model.Add(sum(vars_dia) <= max_dia)
 
+    for lista in por_disciplina_dia.values():
+        model.Add(sum(lista) <= 2)
+    if objetivo_calendario:
+        model.Minimize(sum(objetivo_calendario))
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 15.0
     status = solver.Solve(model)
@@ -710,6 +743,7 @@ with st.sidebar:
             "5. Escolinhas e Google Forms",
             "8. Regras e disponibilidade",
             "9. Importação de cadastros",
+            "10. Calendário acadêmico",
             "6. Grade Regular (Motor + Trava)",
             "7. Impressão Portas das Salas (PDF)"
         ]
@@ -1135,3 +1169,56 @@ elif modulo == "7. Impressão Portas das Salas (PDF)":
             file_name=f"Horarios_Portas_Salas_{datetime.now().strftime('%Y%m%d')}.pdf",
             mime="application/pdf"
         )
+
+
+elif modulo == "10. Calendário acadêmico":
+    st.subheader("Calendário acadêmico institucional")
+    st.info("Cadastre ou importe datas sem aulas regulares. A geração prioriza dias com menos suspensões para disciplinas de uma aula semanal. Eventos não confirmados não devem ser marcados como suspensão.")
+    periodo = st.session_state.periodo_letivo
+    a, b = st.columns(2)
+    with a:
+        ini = st.date_input("Início do período", value=pd.to_datetime(periodo["inicio"]).date() if periodo.get("inicio") else None, key="cal_ini")
+    with b:
+        fim = st.date_input("Fim do período", value=pd.to_datetime(periodo["fim"]).date() if periodo.get("fim") else None, key="cal_fim")
+    if ini and fim and ini > fim:
+        st.error("A data inicial precisa anteceder a final.")
+    elif st.button("Salvar período", disabled=not (ini and fim and ini <= fim)):
+        st.session_state.periodo_letivo = {"inicio": ini.isoformat(), "fim": fim.isoformat()}
+        st.success("Período salvo nesta sessão.")
+    modelo = io.BytesIO()
+    with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
+        pd.DataFrame(columns=SCHEMAS["calendario_df"]).to_excel(writer, index=False, sheet_name="Calendario")
+    st.download_button("Baixar modelo Excel", modelo.getvalue(), "modelo_calendario.xlsx")
+    arquivo = st.file_uploader("Importar calendário estruturado", type=["xlsx","csv"], key="cal_import")
+    if arquivo:
+        try:
+            df_import = pd.read_excel(arquivo) if arquivo.name.lower().endswith(".xlsx") else pd.read_csv(arquivo, sep=None, engine="python")
+            if not set(SCHEMAS["calendario_df"]).issubset(df_import.columns):
+                st.error("Use as colunas Data, Evento e Suspender_Aulas (Sim/Não).")
+            else:
+                df_import = df_import[SCHEMAS["calendario_df"]].fillna("")
+                df_import["Data"] = df_import["Data"].map(lambda v: str(v)[:10] if isinstance(v, datetime) else str(v))
+                st.dataframe(df_import, hide_index=True)
+                if st.button("Confirmar importação do calendário"):
+                    st.session_state.calendario_df = df_import
+                    st.success("Calendário importado.")
+        except Exception as exc:
+            st.error(f"Não foi possível ler o calendário: {exc}")
+    st.caption("PDF e imagem: extração automática ainda não disponível nesta versão.")
+    edit = st.data_editor(st.session_state.calendario_df, num_rows="dynamic", hide_index=True, key="cal_editor",
+        column_config={"Data": st.column_config.TextColumn("Data (DD/MM/AAAA ou AAAA-MM-DD)"), "Suspender_Aulas": st.column_config.SelectboxColumn("Suspender aulas?", options=["Sim","Não"])})
+    if st.button("Salvar eventos"):
+        invalidas = [str(v) for v in edit["Data"] if pd.isna(pd.to_datetime(v, errors="coerce", dayfirst=True))]
+        if invalidas:
+            st.error("Revise as datas: " + ", ".join(invalidas))
+        else:
+            st.session_state.calendario_df = edit.fillna("")
+            st.success("Eventos salvos. Faça um backup para conservar os dados.")
+    periodo = st.session_state.periodo_letivo
+    if periodo.get("inicio") and periodo.get("fim"):
+        dias = pd.date_range(periodo["inicio"], periodo["fim"], freq="D")
+        susp = datas_suspensas(st.session_state.calendario_df)
+        resumo = pd.DataFrame([{"Dia": nome, "Dias no período": sum(d.weekday()==i for d in dias), "Suspensões": sum(d.weekday()==i and d in susp for d in dias), "Dias disponíveis": sum(d.weekday()==i and d not in susp for d in dias)} for i,nome in enumerate(DIAS_SEMANA)])
+        st.dataframe(resumo, hide_index=True)
+        st.bar_chart(resumo.set_index("Dia")["Dias disponíveis"])
+        st.caption("Projeção de segunda a sexta; sábados especiais e eventos sem suspensão não são contabilizados como aulas regulares.")
