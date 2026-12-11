@@ -1435,6 +1435,72 @@ elif modulo == "Geração da grade regular":
 # MÓDULO 7: IMPRESSÃO DUPLA PARA PORTAS DAS SALAS (PDF)
 # ==============================================================================
 elif modulo == "Consulta de horários":
+    def exibir_semana_turma(df, chave, historico=False):
+        if df.empty:
+            st.info("Nenhuma aula disponível nesta fonte.")
+            return
+        turnos = sorted(df["Turno"].dropna().astype(str).unique())
+        turno = st.selectbox("Turno", ["Todos"]+turnos,key=chave+"_turno")
+        recorte = df if turno=="Todos" else df[df["Turno"].astype(str)==turno]
+        turmas = sorted(recorte["Turma"].astype(str).unique())
+        selecionadas = st.multiselect("Turmas",turmas,default=turmas,key=chave+"_turmas")
+        mostrar_prof = st.checkbox("Mostrar professores",value=True,key=chave+"_prof")
+        nomes = {"POR":"Português","MAT":"Matemática","HIS":"História","GEO":"Geografia","CIE":"Ciências","ING":"Inglês","EDF":"Ed. Física","ART":"Artes"}
+        cores = {"POR":"#DBEAFE","MAT":"#DCFCE7","HIS":"#FEF3C7","GEO":"#CFFAFE","CIE":"#F3E8FF","ING":"#FCE7F3","EDF":"#FED7AA","ART":"#E0E7FF"}
+        paleta = ["#DBEAFE","#DCFCE7","#FEF3C7","#F3E8FF","#FCE7F3","#CFFAFE","#FFE4D6","#E2E8F0"]
+        for turma in selecionadas:
+            g = recorte[recorte["Turma"].astype(str)==turma].copy()
+            st.markdown("#### "+turma)
+            st.caption(" · ".join(str(v) for v in g["Sala"].unique())+" | "+ " · ".join(str(v) for v in g["Segmento"].unique())+f" | {len(g)} aulas semanais")
+            pares = set()
+            for h in g["Horario"].astype(str):
+                try:
+                    a,b = [v.strip() for v in h.split(" - ",1)]
+                    if time_to_min(a)<time_to_min(b):
+                        pares.add((a,b))
+                except Exception:
+                    continue
+            pausas = set()
+            # Na grade histórica, inferir somente lacunas entre tempos consecutivos
+            # efetivamente presentes; não aplicar configurações de outro ano.
+            if historico:
+                tempos = sorted(pares,key=lambda p:time_to_min(p[0]))
+            else:
+                segs = g["Segmento"].unique()
+                tempos = [(x["inicio"],x["fim"]) for x in horarios_configurados().get(segs[0],[])] if len(segs)==1 else []
+            for a,b in zip(tempos,tempos[1:]):
+                if time_to_min(a[1])<time_to_min(b[0]):
+                    pausa=(a[1],b[0])
+                    if not any(intervals_overlap(time_to_min(pausa[0]),time_to_min(pausa[1]),time_to_min(x),time_to_min(y)) for x,y in pares):
+                        pausas.add(pausa)
+            linhas=sorted(pares|pausas,key=lambda p:(time_to_min(p[0]),time_to_min(p[1])))
+            partes=['<div style="overflow-x:auto;margin-bottom:20px"><table style="width:100%;min-width:650px;border-collapse:separate;border-spacing:4px;table-layout:fixed;font-size:14px"><thead><tr>']
+            for titulo in ["Horário","Seg","Ter","Qua","Qui","Sex"]:
+                partes.append('<th style="background:#183451;color:white;padding:12px 5px;border-radius:5px;text-align:center">'+titulo+'</th>')
+            partes.append('</tr></thead><tbody>')
+            for ini,fim in linhas:
+                partes.append('<tr><th style="text-align:center;font-size:12px;white-space:nowrap;padding:8px 2px">'+html.escape(ini+'–'+fim)+'</th>')
+                for dia in DIAS_SEMANA:
+                    itens=g[(g["Dia"]==dia)&(g["Horario"].astype(str).str.strip()==ini+" - "+fim)]
+                    if (ini,fim) in pausas:
+                        conteudo='<div style="background:#E5E7EB;color:#374151;border-radius:6px;padding:16px 4px;text-align:center">Intervalo</div>'
+                    elif itens.empty:
+                        conteudo='<div style="background:#F1F5F9;color:#64748B;border-radius:6px;padding:16px 4px;text-align:center">—</div>'
+                    else:
+                        cards=[]
+                        for _,e in itens.iterrows():
+                            disc=str(e["Disciplina"])
+                            cor=cores.get(disc,paleta[sum(ord(c) for c in disc)%len(paleta)])
+                            prof='<div style="font-size:11px;margin-top:4px">'+html.escape(str(e["Professor"]))+'</div>' if mostrar_prof else ''
+                            cards.append('<div style="background:'+cor+';color:#172033;border-radius:6px;padding:12px 4px;text-align:center;min-height:48px;overflow-wrap:anywhere">'+html.escape(nomes.get(disc,disc))+prof+'</div>')
+                        conteudo="".join(cards)
+                    partes.append('<td style="padding:0;vertical-align:middle">'+conteudo+'</td>')
+                partes.append('</tr>')
+            partes.append('</tbody></table></div>')
+            st.markdown("".join(partes),unsafe_allow_html=True)
+        if historico:
+            st.caption("Intervalos históricos inferidos das lacunas entre tempos registrados; confira com o calendário da época.")
+
     def exibir_grade_geral(df, chave):
         if df.empty:
             st.info("Nenhuma aula disponível nesta fonte.")
@@ -1462,7 +1528,7 @@ elif modulo == "Consulta de horários":
 
     st.title("Consulta de horários")
     st.caption("Consulte a grade gerada ou a grade histórica importada, sem recalcular ou modificar a grade oficial.")
-    tipo = st.radio("Consultar por", ["Grade geral","Turma","Professor","Sala"], horizontal=True, key="consulta_tipo")
+    tipo = st.radio("Consultar por", ["Grade semanal","Grade geral","Turma","Professor","Sala"], horizontal=True, key="consulta_tipo")
     with st.expander("Importar grade histórica do Urânia", expanded=st.session_state.grade_historica_df.empty):
         st.caption("Importe o CSV consolidado dos relatórios reais. A importação não altera a matriz curricular nem a grade gerada.")
         arq_hist = st.file_uploader("Arquivo CSV da grade histórica", type=["csv"], key="historico_csv")
@@ -1484,7 +1550,7 @@ elif modulo == "Consulta de horários":
                     if not all(re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (ini_h,fim_h)) or not time_to_min(ini_h)<time_to_min(fim_h):
                         raise ValueError("Horário inválido: "+horario)
                 st.write(f"{len(hist)} aulas de {hist['Turma'].nunique()} turmas.")
-                exibir_grade_geral(hist,"previa_hist")
+                exibir_semana_turma(hist,"previa_hist_semana",historico=True)
                 if st.button("Confirmar importação histórica",key="importar_historico"):
                     st.session_state.grade_historica_df = hist
                     ok,msg = salvar_em_disco()
@@ -1499,7 +1565,9 @@ elif modulo == "Consulta de horários":
     base = st.session_state.grade_historica_df.copy() if historica else st.session_state.grade_gerada_df.copy()
     if historica:
         st.info("Consulta histórica. Estes horários não serão tratados como a grade oficial do novo período.")
-    if tipo == "Grade geral":
+    if tipo == "Grade semanal":
+        exibir_semana_turma(base,"consulta_semana",historico=historica)
+    elif tipo == "Grade geral":
         exibir_grade_geral(base,"consulta_geral")
     else:
         cad = {"Turma":st.session_state.turmas_df["Turma"],"Professor":st.session_state.professores_df["Professor"],"Sala":st.session_state.turmas_df["Sala"]}
