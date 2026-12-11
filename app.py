@@ -77,6 +77,7 @@ def init_session_state():
             "escola_nome": "", "subtitulo": "", "cor_primaria": "#183451",
             "cor_secundaria": "#235C70", "cor_destaque": "#E9B949",
             "logo_bytes": None, "logo_documento_bytes": None,
+            "usar_paleta": False,
             "plano": "", "licenca_ativa": False,
         }
     for key, cols in SCHEMAS.items():
@@ -193,7 +194,7 @@ class PDFRelatorioGeral(FPDF):
         self.ln(4)
 
 def gerar_pdf_tabela_bytes(titulo_rel, df):
-    pdf = PDFRelatorioGeral(st.session_state.brand, titulo_rel)
+    pdf = PDFRelatorioGeral(identidade_efetiva(st.session_state.brand), titulo_rel)
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_fill_color(230, 230, 230)
@@ -220,7 +221,13 @@ carregar_de_disco_se_existir()
 # ==============================================================================
 # 2. ESTILO CSS WHITE LABEL DINÂMICO
 # ==============================================================================
-b = st.session_state.brand
+def identidade_efetiva(cfg):
+    resultado = dict(cfg)
+    if not cfg.get("usar_paleta", True):
+        resultado.update(cor_primaria="#183451", cor_secundaria="#235C70", cor_destaque="#E9B949")
+    return resultado
+
+b = identidade_efetiva(st.session_state.brand)
 st.markdown(f"""
 <style>
     .header-box {{
@@ -571,7 +578,7 @@ class PDFPortaSala(FPDF):
             self.ln(15)
 
 def gerar_pdf_salas_bytes(salas_selecionadas):
-    pdf = PDFPortaSala(st.session_state.brand)
+    pdf = PDFPortaSala(identidade_efetiva(st.session_state.brand))
     turmas_df = st.session_state.turmas_df
     grade_df = st.session_state.grade_gerada_df
 
@@ -683,13 +690,15 @@ elif modulo == "1. Identidade Visual (White Label)":
         novo_nome = st.text_input("Nome da Instituição / Unidade:", value=st.session_state.brand["escola_nome"])
         novo_sub = st.text_input("Subtítulo do Cabeçalho:", value=st.session_state.brand["subtitulo"])
 
+        usar_paleta = st.checkbox("Usar paleta de cores da instituição", value=st.session_state.brand.get("usar_paleta", True))
+        st.caption("Desmarque para usar a paleta padrão do sistema. As cores cadastradas serão preservadas.")
         cc1, cc2, cc3 = st.columns(3)
         with cc1:
-            c_prim = st.color_picker("Cor Primária", value=st.session_state.brand["cor_primaria"])
+            c_prim = st.color_picker("Cor Primária", value=st.session_state.brand["cor_primaria"], disabled=not usar_paleta)
         with cc2:
-            c_sec = st.color_picker("Cor Secundária", value=st.session_state.brand["cor_secundaria"])
+            c_sec = st.color_picker("Cor Secundária", value=st.session_state.brand["cor_secundaria"], disabled=not usar_paleta)
         with cc3:
-            c_dest = st.color_picker("Cor Destaque", value=st.session_state.brand["cor_destaque"])
+            c_dest = st.color_picker("Cor Destaque", value=st.session_state.brand["cor_destaque"], disabled=not usar_paleta)
 
     with c2:
         logo_up = st.file_uploader("Logomarca da Escola (PNG ou JPG)", type=["png", "jpg", "jpeg", "webp"])
@@ -705,6 +714,7 @@ elif modulo == "1. Identidade Visual (White Label)":
     if st.button("💾 Salvar Identidade Visual", type="primary"):
         st.session_state.brand["escola_nome"] = novo_nome
         st.session_state.brand["subtitulo"] = novo_sub
+        st.session_state.brand["usar_paleta"] = usar_paleta
         st.session_state.brand["cor_primaria"] = c_prim
         st.session_state.brand["cor_secundaria"] = c_sec
         st.session_state.brand["cor_destaque"] = c_dest
