@@ -3,6 +3,7 @@ import pandas as pd
 from ortools.sat.python import cp_model
 from fpdf import FPDF
 import io
+import html
 import os
 import json
 import base64
@@ -60,186 +61,31 @@ SLOTS_DEFINICAO = {
     ]
 }
 
-# Dias com 6ª aula ativa para cada turma real da escola piloto
-DIAS_6_AULA_PILOTO = {
-    # Fund II Manhã
-    "6º A": ["Segunda"],
-    "6º B": ["Quarta"],
-    "7º A": ["Terça"],
-    "7º B": ["Terça"],
-    "8º A": ["Terça", "Quarta", "Sexta"],
-    "8º B": ["Segunda", "Terça", "Sexta"],
-    "8º C": ["Segunda", "Quarta", "Sexta"],
-    "9º A": ["Terça", "Quarta", "Quinta"],
-    "9º B": ["Segunda", "Terça", "Quarta"],
-    # Médio Manhã (6ª aula todos os dias)
-    "1ª A": DIAS_SEMANA, "1ª B": DIAS_SEMANA, "1ª C": DIAS_SEMANA, "1ª D": DIAS_SEMANA,
-    "2ª A": DIAS_SEMANA, "2ª B": DIAS_SEMANA, "2ª C": DIAS_SEMANA,
-    "3ª A": DIAS_SEMANA, "3ª B": DIAS_SEMANA, "3ª C": DIAS_SEMANA, "3ª D": DIAS_SEMANA,
-    # Fund II Tarde (Seg e Sex saída obrigatória às 17:50)
-    "6º C": ["Quarta"],
-    "6º D": ["Terça"],
-    "7º C": ["Quinta"],
-    "7º D": ["Terça"],
-    "8º D": ["Terça", "Quarta", "Quinta"],
-    "9º C": ["Terça", "Quarta", "Quinta"],
-    "9º D": ["Terça", "Quarta", "Quinta"],
+# Cadastros neutros: dados institucionais são importados separadamente.
+SCHEMAS = {
+    "turmas_df": ["Turma","Serie","Segmento","Turno","Sala","Dias_6_Aula"],
+    "professores_df": ["Professor","Bloqueio_Manha","Bloqueio_Tarde","Max_Aulas_Dia","Observacoes"],
+    "matriz_df": ["Turma","Disciplina","Professor","Aulas_Semana"],
+    "plantoes_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim"],
+    "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico"],
+    "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
+    "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
 }
-
-LISTA_PROFESSORES_PILOTO = [
-    "Patrícia", "Patrícia Lamana", "Alexandre Rosa", "Atualpa", "Luciana", "Cláudio", "Mayco", "Aníbal",
-    "Catharina", "Fernanda", "Carolina", "Beatriz Santos", "Amanda", "André", "Gerusa",
-    "Elaine", "Maria de Jesus", "Clébia", "Cristiane", "Renato", "Érick", "Edson",
-    "Gabriel", "Fábio", "Estanislau", "Felipe Augusto", "Edgar", "Lester", "Priscila",
-    "Alessandra", "Beatriz", "Adriana", "Lívia", "Fabiano", "Djalma", "Aguinelo",
-    "Edilson", "Vivianne", "Márcio Lima", "Edvan", "Luiz Gustavo", "Tainá",
-    "Henrique e Rodrigo", "Muryllo", "Alexandre Simeão", "Moisés", "Tayara",
-    "Gilmar Júnior", "Kamila", "Nando", "Rodrigo", "Rodrigo Vieira", "Isabela", "Strawinsky", "Ítalo",
-    "Dâmia", "Fabrício", "Jorge", "Não informado"
-]
-
 def init_session_state():
     if "brand" not in st.session_state:
         st.session_state.brand = {
-            "escola_nome": "Colégio Rogacionista - Base Física II / Unidade Brasília",
-            "subtitulo": "Coordenação Pedagógica • Grade Horária Oficial",
-            "cor_primaria": "#990000",
-            "cor_secundaria": "#DC4900",
-            "cor_destaque": "#FEC600",
-            "logo_bytes": None,
-            "licenca_ativa": True,
-            "plano": "Anual Pro (Hotmart)"
+            "escola_nome": "", "subtitulo": "", "cor_primaria": "#183451",
+            "cor_secundaria": "#235C70", "cor_destaque": "#E9B949",
+            "logo_bytes": None, "logo_documento_bytes": None,
+            "plano": "", "licenca_ativa": False,
         }
-
-    if "turmas_df" not in st.session_state:
-        dados_turmas = [
-            # Fund II Manhã (Salas 01 a 09)
-            {"Turma": "6º A", "Serie": "6º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 01", "Dias_6_Aula": "Segunda"},
-            {"Turma": "6º B", "Serie": "6º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 02", "Dias_6_Aula": "Quarta"},
-            {"Turma": "7º A", "Serie": "7º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 03", "Dias_6_Aula": "Terça"},
-            {"Turma": "7º B", "Serie": "7º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 04", "Dias_6_Aula": "Terça"},
-            {"Turma": "8º A", "Serie": "8º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 05", "Dias_6_Aula": "Terça, Quarta, Sexta"},
-            {"Turma": "8º B", "Serie": "8º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 06", "Dias_6_Aula": "Segunda, Terça, Sexta"},
-            {"Turma": "8º C", "Serie": "8º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 07", "Dias_6_Aula": "Segunda, Quarta, Sexta"},
-            {"Turma": "9º A", "Serie": "9º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 08", "Dias_6_Aula": "Terça, Quarta, Quinta"},
-            {"Turma": "9º B", "Serie": "9º Ano", "Segmento": "Fund II Manhã", "Turno": "Manhã", "Sala": "Sala 09", "Dias_6_Aula": "Segunda, Terça, Quarta"},
-            # Médio Manhã (Salas 10 a 20)
-            {"Turma": "1ª A", "Serie": "1ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 10", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "1ª B", "Serie": "1ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 11", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "1ª C", "Serie": "1ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 12", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "1ª D", "Serie": "1ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 13", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "2ª A", "Serie": "2ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 14", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "2ª B", "Serie": "2ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 15", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "2ª C", "Serie": "2ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 16", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "3ª A", "Serie": "3ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 17", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "3ª B", "Serie": "3ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 18", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "3ª C", "Serie": "3ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 19", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            {"Turma": "3ª D", "Serie": "3ª Série EM", "Segmento": "Médio Manhã", "Turno": "Manhã", "Sala": "Sala 20", "Dias_6_Aula": "Segunda, Terça, Quarta, Quinta, Sexta"},
-            # Fund II Tarde (Pareadas nas Salas 01 a 07)
-            {"Turma": "6º C", "Serie": "6º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 01", "Dias_6_Aula": "Quarta"},
-            {"Turma": "6º D", "Serie": "6º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 02", "Dias_6_Aula": "Terça"},
-            {"Turma": "7º C", "Serie": "7º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 03", "Dias_6_Aula": "Quinta"},
-            {"Turma": "7º D", "Serie": "7º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 04", "Dias_6_Aula": "Terça"},
-            {"Turma": "8º D", "Serie": "8º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 06", "Dias_6_Aula": "Terça, Quarta, Quinta"},
-            {"Turma": "9º C", "Serie": "9º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 05", "Dias_6_Aula": "Terça, Quarta, Quinta"},
-            {"Turma": "9º D", "Serie": "9º Ano", "Segmento": "Fund II Tarde", "Turno": "Tarde", "Sala": "Sala 07", "Dias_6_Aula": "Terça, Quarta, Quinta"},
-        ]
-        st.session_state.turmas_df = pd.DataFrame(dados_turmas)
-
-    if "professores_df" not in st.session_state:
-        st.session_state.professores_df = pd.DataFrame([
-            {"Professor": p, "Bloqueio_Manha": False, "Bloqueio_Tarde": False, "Max_Aulas_Dia": 6, "Observacoes": ""}
-            for p in LISTA_PROFESSORES_PILOTO
-        ])
-
-    if "matriz_df" not in st.session_state:
-        matriz_exemplo = [
-            {"Turma": "6º A", "Disciplina": "MAT", "Professor": "Patrícia", "Aulas_Semana": 5},
-            {"Turma": "6º A", "Disciplina": "POR", "Professor": "Fernanda", "Aulas_Semana": 5},
-            {"Turma": "6º A", "Disciplina": "ING", "Professor": "Alessandra", "Aulas_Semana": 3},
-            {"Turma": "6º A", "Disciplina": "DG",  "Professor": "Patrícia", "Aulas_Semana": 1},
-            {"Turma": "6º A", "Disciplina": "HIS", "Professor": "Alexandre Rosa", "Aulas_Semana": 3},
-            {"Turma": "6º A", "Disciplina": "GEO", "Professor": "Atualpa", "Aulas_Semana": 3},
-            {"Turma": "6º A", "Disciplina": "CIE", "Professor": "Catharina", "Aulas_Semana": 3},
-            {"Turma": "6º A", "Disciplina": "ART", "Professor": "Beatriz Santos", "Aulas_Semana": 1},
-            {"Turma": "6º A", "Disciplina": "EDF", "Professor": "Edson", "Aulas_Semana": 2},
-            {"Turma": "6º B", "Disciplina": "MAT", "Professor": "Patrícia", "Aulas_Semana": 5},
-            {"Turma": "6º B", "Disciplina": "POR", "Professor": "Fernanda", "Aulas_Semana": 5},
-            {"Turma": "6º B", "Disciplina": "ING", "Professor": "Alessandra", "Aulas_Semana": 3},
-            {"Turma": "6º B", "Disciplina": "HIS", "Professor": "Alexandre Rosa", "Aulas_Semana": 3},
-            {"Turma": "6º B", "Disciplina": "GEO", "Professor": "Atualpa", "Aulas_Semana": 3},
-            {"Turma": "6º B", "Disciplina": "CIE", "Professor": "Catharina", "Aulas_Semana": 3},
-            {"Turma": "6º C", "Disciplina": "MAT", "Professor": "Luciana", "Aulas_Semana": 5},
-            {"Turma": "6º C", "Disciplina": "POR", "Professor": "Fernanda", "Aulas_Semana": 5},
-            {"Turma": "6º C", "Disciplina": "ING", "Professor": "Alessandra", "Aulas_Semana": 3},
-            {"Turma": "6º C", "Disciplina": "DG",  "Professor": "Priscila", "Aulas_Semana": 1},
-            {"Turma": "1ª A", "Disciplina": "RED", "Professor": "Maria de Jesus", "Aulas_Semana": 2},
-            {"Turma": "1ª A", "Disciplina": "GRA", "Professor": "Elaine", "Aulas_Semana": 3},
-            {"Turma": "1ª A", "Disciplina": "MAT", "Professor": "Cláudio", "Aulas_Semana": 4},
-            {"Turma": "1ª A", "Disciplina": "FIS", "Professor": "Mayco", "Aulas_Semana": 3},
-            {"Turma": "1ª A", "Disciplina": "QUI", "Professor": "Aníbal", "Aulas_Semana": 3},
-        ]
-        st.session_state.matriz_df = pd.DataFrame(matriz_exemplo)
-
-    if "plantoes_df" not in st.session_state:
-        st.session_state.plantoes_df = pd.DataFrame([
-            {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "DG",  "Professor": "Patrícia",       "Dia": "Terça",  "Inicio": "09:20", "Fim": "10:10"},
-            {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "ING", "Professor": "Alessandra",     "Dia": "Quarta", "Inicio": "08:10", "Fim": "09:00"},
-            {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "POR", "Professor": "Fernanda",       "Dia": "Terça",  "Inicio": "08:10", "Fim": "09:00"},
-            {"Publico": "6º Ano (Manhã)", "Series_Atendidas": "6º Ano", "Disciplina": "MAT", "Professor": "Patrícia",       "Dia": "Quinta", "Inicio": "10:10", "Fim": "11:00"},
-            {"Publico": "6º Ano (Tarde)", "Series_Atendidas": "6º Ano", "Disciplina": "DG",  "Professor": "Priscila",       "Dia": "Terça",  "Inicio": "16:10", "Fim": "17:00"},
-            {"Publico": "6º Ano (Tarde)", "Series_Atendidas": "6º Ano", "Disciplina": "ING", "Professor": "Alessandra",     "Dia": "Quinta", "Inicio": "14:10", "Fim": "15:00"},
-            {"Publico": "6º Ano (Tarde)", "Series_Atendidas": "6º Ano", "Disciplina": "POR", "Professor": "Fernanda",       "Dia": "Quinta", "Inicio": "15:00", "Fim": "15:50"},
-            {"Publico": "6º Ano (Tarde)", "Series_Atendidas": "6º Ano", "Disciplina": "MAT", "Professor": "Luciana",        "Dia": "Terça",  "Inicio": "15:00", "Fim": "15:50"},
-            {"Publico": "Médio (Tarde)",  "Series_Atendidas": "1ª Série EM, 2ª Série EM, 3ª Série EM", "Disciplina": "RED", "Professor": "Maria de Jesus", "Dia": "Terça",  "Inicio": "14:10", "Fim": "15:00"},
-            {"Publico": "Médio (Tarde)",  "Series_Atendidas": "1ª Série EM, 2ª Série EM, 3ª Série EM", "Disciplina": "GRA", "Professor": "Elaine",         "Dia": "Quinta", "Inicio": "16:10", "Fim": "17:00"},
-        ])
-
-    if "escolinhas_df" not in st.session_state:
-        st.session_state.escolinhas_df = pd.DataFrame([
-            {"Codigo": "SD-DA01", "Modalidade": "Dança (Teatro Musical)", "Unidade": "Colégio Social", "Professor": "Patrícia Lamana", "Dia": "Quinta", "Inicio": "09:40", "Fim": "11:20", "Duracao": "1h40", "Vagas": 12, "Publico": "6º ao 9º ano (Vesp)"},
-            {"Codigo": "SD-DA02", "Modalidade": "Dança (Teatro Musical)", "Unidade": "Colégio Social", "Professor": "Patrícia Lamana", "Dia": "Quinta", "Inicio": "16:00", "Fim": "17:40", "Duracao": "1h40", "Vagas": 12, "Publico": "6º ao 8º ano (Mat)"},
-            {"Codigo": "SD-DA03", "Modalidade": "Dança (Teatro Musical)", "Unidade": "Colégio Social", "Professor": "Patrícia Lamana", "Dia": "Quinta", "Inicio": "14:00", "Fim": "15:40", "Duracao": "1h40", "Vagas": 12, "Publico": "9º ano ao EM (Mat)"},
-            {"Codigo": "SD-TE01", "Modalidade": "Teatro", "Unidade": "Colégio Social", "Professor": "Nando", "Dia": "Quinta", "Inicio": "08:00", "Fim": "09:40", "Duracao": "1h40", "Vagas": 20, "Publico": "6º e 7º ano (Vesp)"},
-            {"Codigo": "SD-TE02", "Modalidade": "Teatro", "Unidade": "Colégio Social", "Professor": "Nando", "Dia": "Quinta", "Inicio": "10:00", "Fim": "11:40", "Duracao": "1h40", "Vagas": 20, "Publico": "8º e 9º ano (Vesp)"},
-            {"Codigo": "SD-TE03", "Modalidade": "Teatro", "Unidade": "Colégio Social", "Professor": "Nando", "Dia": "Quinta", "Inicio": "14:00", "Fim": "15:40", "Duracao": "1h40", "Vagas": 20, "Publico": "6º e 7º ano (Mat)"},
-            {"Codigo": "SD-TE04", "Modalidade": "Teatro", "Unidade": "Colégio Social", "Professor": "Nando", "Dia": "Quinta", "Inicio": "16:00", "Fim": "17:40", "Duracao": "1h40", "Vagas": 20, "Publico": "8º e 9º ano (Mat)"},
-            {"Codigo": "SD-TE05", "Modalidade": "Teatro", "Unidade": "Colégio Social", "Professor": "Nando", "Dia": "Quinta", "Inicio": "16:00", "Fim": "17:40", "Duracao": "1h40", "Vagas": 20, "Publico": "Ensino Médio (Mat)"},
-            {"Codigo": "SD-VIO01", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "07:30", "Fim": "08:20", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Iniciante"},
-            {"Codigo": "SD-VIO02", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "08:20", "Fim": "09:10", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Interm."},
-            {"Codigo": "SD-VIO03", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "11:10", "Fim": "12:00", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Avançado"},
-            {"Codigo": "SD-VIO04", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "15:10", "Fim": "16:00", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Iniciante"},
-            {"Codigo": "SD-VIO05", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "13:30", "Fim": "14:20", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Interm."},
-            {"Codigo": "SD-VIO06", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Segunda", "Inicio": "13:45", "Fim": "14:35", "Duracao": "50 min", "Vagas": 8, "Publico": "6º ao 9º Avançado"},
-            {"Codigo": "SD-VIO07", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Segunda", "Inicio": "14:35", "Fim": "15:25", "Duracao": "50 min", "Vagas": 8, "Publico": "EM Iniciante"},
-            {"Codigo": "SD-VIO08", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Quarta",  "Inicio": "14:20", "Fim": "15:10", "Duracao": "50 min", "Vagas": 8, "Publico": "EM Interm."},
-            {"Codigo": "SD-VIO09", "Modalidade": "Violão", "Unidade": "Sede", "Professor": "Fabrício", "Dia": "Segunda", "Inicio": "17:25", "Fim": "18:15", "Duracao": "50 min", "Vagas": 8, "Publico": "EM Avançado"},
-            {"Codigo": "SD-CAP01", "Modalidade": "Capoeira", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Quarta", "Inicio": "10:30", "Fim": "11:20", "Duracao": "50 min", "Vagas": 15, "Publico": "11 a 17 anos (Vesp)"},
-            {"Codigo": "SD-CAP02", "Modalidade": "Capoeira", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Quarta", "Inicio": "14:35", "Fim": "15:25", "Duracao": "50 min", "Vagas": 15, "Publico": "11 a 17 anos (Mat)"},
-            {"Codigo": "SD-FUT01", "Modalidade": "Futsal", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Quarta",  "Inicio": "10:10", "Fim": "11:50", "Duracao": "1h40",   "Vagas": 20, "Publico": "6º ao 9º Masc"},
-            {"Codigo": "SD-FUT02", "Modalidade": "Futsal", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Segunda", "Inicio": "16:10", "Fim": "17:50", "Duracao": "1h40",   "Vagas": 20, "Publico": "6º ao EM Fem"},
-            {"Codigo": "SD-FUT03", "Modalidade": "Futsal", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Terça",   "Inicio": "17:00", "Fim": "17:50", "Duracao": "50 min", "Vagas": 20, "Publico": "6º e 7º Masc (Ter/Qui)"},
-            {"Codigo": "SD-FUT04", "Modalidade": "Futsal", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Quarta",  "Inicio": "14:10", "Fim": "15:50", "Duracao": "1h40",   "Vagas": 20, "Publico": "8º e 9º Masc"},
-            {"Codigo": "SD-FUT05", "Modalidade": "Futsal", "Unidade": "Sede", "Professor": "Não informado", "Dia": "Quarta",  "Inicio": "16:10", "Fim": "17:50", "Duracao": "1h40",   "Vagas": 20, "Publico": "Ensino Médio Masc"},
-            {"Codigo": "SD-GIN01", "Modalidade": "Ginástica Rítmica", "Unidade": "Colégio Social", "Professor": "Dâmia", "Dia": "Quarta",  "Inicio": "09:25", "Fim": "10:15", "Duracao": "50 min", "Vagas": 12, "Publico": "6º e 7º ano (Qua/Sex)"},
-            {"Codigo": "SD-GIN02", "Modalidade": "Ginástica Rítmica", "Unidade": "Colégio Social", "Professor": "Dâmia", "Dia": "Segunda", "Inicio": "15:25", "Fim": "16:15", "Duracao": "50 min", "Vagas": 12, "Publico": "6º e 7º ano (Seg/Sex)"},
-            {"Codigo": "SD-JIU01", "Modalidade": "Jiu-Jitsu", "Unidade": "Sede",           "Professor": "Jorge", "Dia": "Terça",   "Inicio": "07:30", "Fim": "08:20", "Duracao": "50 min", "Vagas": 30, "Publico": "6º ao 9º ano (Ter/Qui)"},
-            {"Codigo": "SD-JIU02", "Modalidade": "Jiu-Jitsu", "Unidade": "Sede",           "Professor": "Jorge", "Dia": "Segunda", "Inicio": "18:00", "Fim": "18:50", "Duracao": "50 min", "Vagas": 30, "Publico": "6º ao 9º ano (Seg/Qua)"},
-            {"Codigo": "SD-JIU03", "Modalidade": "Jiu-Jitsu", "Unidade": "Sede",           "Professor": "Jorge", "Dia": "Terça",   "Inicio": "17:30", "Fim": "18:20", "Duracao": "50 min", "Vagas": 30, "Publico": "Ensino Médio (Ter/Qui)"},
-            {"Codigo": "SD-JD01",  "Modalidade": "Judô",      "Unidade": "Colégio Social", "Professor": "Jorge", "Dia": "Terça",   "Inicio": "08:30", "Fim": "09:20", "Duracao": "50 min", "Vagas": 30, "Publico": "6º ao 9º ano (Ter/Qui)"},
-            {"Codigo": "SD-JD02",  "Modalidade": "Judô",      "Unidade": "Colégio Social", "Professor": "Jorge", "Dia": "Terça",   "Inicio": "16:30", "Fim": "17:20", "Duracao": "50 min", "Vagas": 30, "Publico": "6º ao 9º ano (Ter/Qui)"},
-            {"Codigo": "SD-XZ01",  "Modalidade": "Xadrez",    "Unidade": "Sede",           "Professor": "Rodrigo Vieira", "Dia": "Quarta", "Inicio": "09:20", "Fim": "11:00", "Duracao": "1h40", "Vagas": 12, "Publico": "6º ao 9º Misto"},
-            {"Codigo": "SD-XZ02",  "Modalidade": "Xadrez",    "Unidade": "Sede",           "Professor": "Rodrigo Vieira", "Dia": "Quarta", "Inicio": "15:20", "Fim": "17:00", "Duracao": "1h40", "Vagas": 12, "Publico": "6º ao 9º Misto"},
-        ])
-
-    if "inscritos_escolinhas_df" not in st.session_state:
-        st.session_state.inscritos_escolinhas_df = pd.DataFrame(columns=["Carimbo", "Aluno", "Turma", "Codigo_Escolhido"])
-
-    if "grade_gerada_df" not in st.session_state:
-        st.session_state.grade_gerada_df = pd.DataFrame()
+    for key, cols in SCHEMAS.items():
+        if key not in st.session_state:
+            st.session_state[key] = pd.DataFrame(columns=cols)
+    if "ultima_geracao" not in st.session_state:
         st.session_state.ultima_geracao = None
 
-ARQUIVO_PERSISTENCIA = "estado_sistema_horarios.json"
+ARQUIVO_PERSISTENCIA = "estado_sistema_horarios_demo.json"
 
 def serializar_estado_json():
     brand_copy = dict(st.session_state.brand)
@@ -248,6 +94,8 @@ def serializar_estado_json():
     else:
         brand_copy["logo_b64"] = None
     brand_copy.pop("logo_bytes", None)
+    logo_doc = brand_copy.pop("logo_documento_bytes", None)
+    brand_copy["logo_documento_b64"] = base64.b64encode(logo_doc).decode("utf-8") if logo_doc else None
     payload = {
         "brand": brand_copy,
         "turmas_df": st.session_state.turmas_df.to_dict(orient="records"),
@@ -267,29 +115,21 @@ def restaurar_estado_json(json_str):
         b_data = dict(data["brand"])
         logo_b64 = b_data.pop("logo_b64", None)
         b_data["logo_bytes"] = base64.b64decode(logo_b64) if logo_b64 else None
+        logo_doc = b_data.pop("logo_documento_b64", None)
+        b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
     for key in ["turmas_df", "professores_df", "matriz_df", "plantoes_df", "escolinhas_df", "inscritos_escolinhas_df", "grade_gerada_df"]:
         if key in data and isinstance(data[key], list):
-            st.session_state[key] = pd.DataFrame(data[key])
+            st.session_state[key] = pd.DataFrame(data[key]) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
     if "ultima_geracao" in data:
         st.session_state.ultima_geracao = data["ultima_geracao"]
 
 def salvar_em_disco():
-    try:
-        with open(ARQUIVO_PERSISTENCIA, "w", encoding="utf-8") as f:
-            f.write(serializar_estado_json())
-        return True, f"Salvo em {ARQUIVO_PERSISTENCIA}"
-    except Exception as e:
-        return False, f"Aviso ao gravar arquivo local: {e}"
+    # Ambiente de homologação: não compartilhar dados entre sessões.
+    return True, "Salvo nesta sessão. Baixe um backup para conservar os dados."
 
 def carregar_de_disco_se_existir():
-    if os.path.exists(ARQUIVO_PERSISTENCIA) and not st.session_state.get("_carregou_disco"):
-        try:
-            with open(ARQUIVO_PERSISTENCIA, "r", encoding="utf-8") as f:
-                restaurar_estado_json(f.read())
-            st.session_state["_carregou_disco"] = True
-        except Exception:
-            pass
+    pass
 
 def hex_to_rgb(hex_color):
     hex_color = hex_color.lstrip("#")
@@ -505,6 +345,8 @@ def calcular_carga_total_professores():
 
 def gerar_grade_ortools():
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
+    if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
+        return None, "Preencha turmas, professores e matriz curricular antes de gerar."
     model = cp_model.CpModel()
     turmas_df = st.session_state.turmas_df
     matriz_df = st.session_state.matriz_df
@@ -631,9 +473,9 @@ class PDFPortaSala(FPDF):
         self.rect(10, 28, 190, 2, style="F")
 
         x_text = 14
-        if self.brand.get("logo_bytes"):
+        if self.brand.get("logo_documento_bytes") or self.brand.get("logo_bytes"):
             try:
-                img_stream = io.BytesIO(self.brand["logo_bytes"])
+                img_stream = io.BytesIO(self.brand.get("logo_documento_bytes") or self.brand["logo_bytes"])
                 self.image(img_stream, x=13, y=10, h=16)
                 x_text = 34
             except Exception:
@@ -758,18 +600,18 @@ def gerar_pdf_salas_bytes(salas_selecionadas):
 # ==============================================================================
 # 5. CABEÇALHO PRINCIPAL E NAVEGAÇÃO LATERAL (7 MÓDULOS)
 # ==============================================================================
-col_logo, col_title = st.columns([1, 6])
+col_logo, col_title = st.columns([1.5, 5.5])
 with col_logo:
     if st.session_state.brand["logo_bytes"]:
-        st.image(st.session_state.brand["logo_bytes"], width=95)
+        st.image(st.session_state.brand["logo_bytes"], use_container_width=True)
     else:
         st.markdown(f"<div style='background:{b['cor_primaria']};color:{b['cor_destaque']};padding:18px;border-radius:10px;text-align:center;font-weight:bold;font-size:1.3rem;'>LOGO</div>", unsafe_allow_html=True)
 
 with col_title:
     st.markdown(f"""
     <div class="header-box">
-        <h1>{b['escola_nome']}</h1>
-        <p>{b['subtitulo']} &nbsp;|&nbsp; <span class="badge-destaque">{b['plano']}</span></p>
+        <h1>{html.escape(b['escola_nome'] or 'Sistema de Horários Escolares')}</h1>
+        <p>{html.escape(b['subtitulo'] or 'Planejamento pedagógico integrado')}</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -778,6 +620,7 @@ with st.sidebar:
     modulo = st.radio(
         "Selecione a etapa:",
         [
+            "0. Painel geral",
             "1. Identidade Visual (White Label)",
             "2. Turmas e Salas Físicas",
             "3. Professores e Carga Horária",
@@ -798,7 +641,7 @@ with st.sidebar:
         use_container_width=True
     )
     arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json")
-    if arq_backup is not None:
+    if arq_backup is not None and st.button("Confirmar restauração"):
         try:
             restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
             salvar_em_disco()
@@ -807,13 +650,31 @@ with st.sidebar:
         except Exception as e:
             st.error(f"Erro ao restaurar backup: {e}")
     st.divider()
-    st.caption("🔒 **Status da Assinatura:** Ativa")
+    st.caption("Ambiente de avaliação • sem assinatura ativa")
     st.caption("🕒 **Relógio Único:** 07:20 às 18:40 (Cruzamento exato de intervalos).")
 
 # ==============================================================================
 # MÓDULO 1: IDENTIDADE VISUAL (WHITE LABEL)
 # ==============================================================================
-if modulo == "1. Identidade Visual (White Label)":
+if modulo == "0. Painel geral":
+    st.title("Visão geral")
+    st.caption("Ambiente de avaliação • dados por sessão • não inserir dados pessoais reais.")
+    c = st.columns(4)
+    c[0].metric("Turmas", len(st.session_state.turmas_df))
+    c[1].metric("Professores", len(st.session_state.professores_df))
+    c[2].metric("Salas", st.session_state.turmas_df["Sala"].nunique())
+    c[3].metric("Atividades", len(st.session_state.plantoes_df)+len(st.session_state.escolinhas_df))
+    st.subheader("Preparação da grade")
+    for nome, chave in [("Turmas e salas", "turmas_df"), ("Corpo docente", "professores_df"), ("Matriz curricular", "matriz_df")]:
+        st.write(nome + (" — preenchido" if not st.session_state[chave].empty else " — pendente"))
+    st.info("Configure os cadastros pelo menu lateral. A geração é manual. A integração com banco de dados e autenticação ainda não está ativa.")
+    st.subheader("Grade atual")
+    if st.session_state.grade_gerada_df.empty:
+        st.caption("Nenhuma grade gerada nesta sessão.")
+    else:
+        st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
+
+elif modulo == "1. Identidade Visual (White Label)":
     st.subheader("🎨 Configuração Institucional White Label")
     st.write("Personalize a logomarca, o cabeçalho e a paleta de 3 cores que serão aplicados em toda a plataforma e nos PDFs das portas das salas.")
 
@@ -831,10 +692,15 @@ if modulo == "1. Identidade Visual (White Label)":
             c_dest = st.color_picker("Cor Destaque", value=st.session_state.brand["cor_destaque"])
 
     with c2:
-        logo_up = st.file_uploader("Logomarca da Escola (PNG ou JPG)", type=["png", "jpg", "jpeg"])
+        logo_up = st.file_uploader("Logomarca da Escola (PNG ou JPG)", type=["png", "jpg", "jpeg", "webp"])
         if logo_up is not None:
             st.session_state.brand["logo_bytes"] = logo_up.read()
-            st.image(st.session_state.brand["logo_bytes"], width=140, caption="Pré-visualização")
+            st.image(st.session_state.brand["logo_bytes"], width=140, caption="Logomarca do site")
+        logo_doc = st.file_uploader("Logomarca dos documentos", type=["png", "jpg", "jpeg", "webp"], key="logo_doc")
+        if logo_doc is not None:
+            st.session_state.brand["logo_documento_bytes"] = logo_doc.getvalue()
+        if st.session_state.brand.get("logo_documento_bytes"):
+            st.image(st.session_state.brand["logo_documento_bytes"], width=140, caption="Logomarca documental")
 
     if st.button("💾 Salvar Identidade Visual", type="primary"):
         st.session_state.brand["escola_nome"] = novo_nome
@@ -966,7 +832,7 @@ elif modulo == "5. Escolinhas e Google Forms":
         num_rows="dynamic",
         use_container_width=True,
         column_config={
-            "Unidade": st.column_config.SelectboxColumn("Unidade", options=["Sede", "Colégio Social"], required=True),
+            "Unidade": st.column_config.TextColumn("Unidade", required=True),
             "Dia": st.column_config.SelectboxColumn("Dia", options=DIAS_SEMANA, required=True),
             "Duracao": st.column_config.SelectboxColumn("Duração", options=["50 min", "1h40"], required=True),
             "Professor": st.column_config.SelectboxColumn("Professor", options=st.session_state.professores_df["Professor"].tolist(), required=True),
