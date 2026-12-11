@@ -8,6 +8,9 @@ import os
 import json
 import base64
 import re
+import urllib.request
+import urllib.error
+import time
 from datetime import datetime
 
 # ==============================================================================
@@ -149,7 +152,7 @@ def serializar_estado_json():
         "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
         "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
     }
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
 def restaurar_estado_json(json_str):
     data = json.loads(json_str)
@@ -162,7 +165,7 @@ def restaurar_estado_json(json_str):
         st.session_state.brand.update(b_data)
     for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
-            st.session_state[key] = pd.DataFrame(data[key]) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
+            st.session_state[key] = pd.DataFrame(data[key]).reindex(columns=list(dict.fromkeys(SCHEMAS[key] + list(pd.DataFrame(data[key]).columns)))) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
     if isinstance(data.get("periodo_letivo"), dict):
         st.session_state.periodo_letivo.update(data["periodo_letivo"])
     if isinstance(data.get("regras"), dict):
@@ -170,12 +173,120 @@ def restaurar_estado_json(json_str):
     if "ultima_geracao" in data:
         st.session_state.ultima_geracao = data["ultima_geracao"]
 
+def api_config():
+    try:
+        return str(st.secrets["SUPABASE_URL"]).rstrip("/"), str(st.secrets["SUPABASE_PUBLISHABLE_KEY"])
+    except (KeyError, FileNotFoundError):
+        return None
+
+def api_request(path, method="GET", body=None, token=None, prefer=None):
+    url, key = api_config()
+    if not url.startswith("https://") or not (key.startswith("sb_publishable_") or key.startswith("eyJ")):
+        raise RuntimeError("Configuração inválida")
+    headers = {"apikey": key, "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if prefer:
+        headers["Prefer"] = prefer
+    req = urllib.request.Request(url + path, data=json.dumps(body, allow_nan=False).encode() if body is not None else None, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as response:
+        raw = response.read()
+        return json.loads(raw) if raw else None
+
+def token_atual():
+    auth = st.session_state.get("_auth")
+    if not auth:
+        raise RuntimeError("Sessão não autenticada")
+    if time.time() >= auth["_expires"] - 90:
+        novo = api_request("/auth/v1/token?grant_type=refresh_token", "POST", {"refresh_token": auth["refresh_token"]})
+        novo["_expires"] = time.time() + novo["expires_in"]
+        st.session_state["_auth"] = novo
+        auth = novo
+    return auth["access_token"]
+
+def entrar_workspace():
+    if not api_config():
+        st.warning("Ambiente temporário: configure SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY nos Secrets do Streamlit. Não insira dados pessoais neste modo.")
+        return
+    if "_auth" not in st.session_state:
+        st.title("Sistema de Horários Escolares")
+        st.subheader("Acesso institucional")
+        with st.form("login_institucional", clear_on_submit=True):
+            email = st.text_input("E-mail")
+            senha = st.text_input("Senha", type="password")
+            entrar = st.form_submit_button("Entrar")
+        if entrar:
+            try:
+                auth = api_request("/auth/v1/token?grant_type=password", "POST", {"email":email.strip(),"password":senha})
+                auth["_expires"] = time.time() + auth["expires_in"]
+                st.session_state["_auth"] = auth
+                st.rerun()
+            except Exception:
+                st.error("Não foi possível entrar. Confira as credenciais e a configuração.")
+        st.stop()
+    if st.sidebar.button("Sair da conta", key="sair_auth"):
+        try:
+            api_request("/auth/v1/logout", "POST", token=token_atual())
+        except Exception:
+            pass
+        st.session_state.clear()
+        st.rerun()
+    try:
+        token = token_atual()
+        membros = api_request("/rest/v1/instituicao_membros?select=instituicao_id,papel,instituicoes(nome)", token=token)
+        editores = [m for m in membros if m["papel"] in ("admin","editor")]
+        if not editores:
+            st.warning("Conta sem vínculo institucional de edição. Solicite autorização ao administrador.")
+            st.stop()
+        ids = [m["instituicao_id"] for m in editores]
+        nomes = {m["instituicao_id"]:m["instituicoes"]["nome"] for m in editores}
+        escolhido = st.sidebar.selectbox("Instituição", ids, format_func=lambda v: nomes[v], key="_workspace")
+        if st.session_state.get("_workspace_loaded") != escolhido:
+            # Não herdar dados de outro usuário/instituição.
+            for k in list(st.session_state.keys()):
+                if k not in ("_auth","_workspace"):
+                    del st.session_state[k]
+            init_session_state()
+            linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao&instituicao_id=eq." + escolhido, token=token)
+            if linhas:
+                restaurar_estado_json(json.dumps(linhas[0]["dados"]))
+            st.session_state["_rev"] = linhas[0]["revisao"] if linhas else 0
+            st.session_state["_workspace_loaded"] = escolhido
+            st.session_state["_saved_state"] = serializar_estado_json()
+        st.sidebar.caption("Conectado ao banco privado")
+    except Exception:
+        st.error("Não foi possível carregar a instituição com segurança. Tente sair e entrar novamente.")
+        st.stop()
+
 def salvar_em_disco():
-    # Ambiente de homologação: não compartilhar dados entre sessões.
-    return True, "Salvo nesta sessão. Baixe um backup para conservar os dados."
+    if not api_config():
+        return True, "Salvo nesta sessão. Baixe um backup para conservar os dados."
+    try:
+        atual = serializar_estado_json()
+        if atual == st.session_state.get("_saved_state"):
+            return True, "Sem alterações pendentes."
+        # JSON estrito para Postgres; substitui NaN de células vazias por null.
+        dados = json.loads(atual, parse_constant=lambda _: None)
+        inst = st.session_state["_workspace_loaded"]
+        rev = st.session_state["_rev"]
+        token = token_atual()
+        corpo = {"dados":dados,"revisao":rev+1,"atualizado_em":datetime.now().astimezone().isoformat()}
+        if rev == 0:
+            corpo["instituicao_id"] = inst
+            linhas = api_request("/rest/v1/instituicao_estado", "POST", corpo, token, "return=representation")
+        else:
+            linhas = api_request("/rest/v1/instituicao_estado?instituicao_id=eq."+inst+"&revisao=eq."+str(rev), "PATCH", corpo, token, "return=representation")
+        if not linhas:
+            raise RuntimeError("Conflito de revisão")
+        st.session_state["_rev"] = linhas[0]["revisao"]
+        st.session_state["_saved_state"] = atual
+        return True, "Salvo no banco de dados."
+    except Exception:
+        st.error("Não foi possível gravar no banco. Pode haver uma alteração concorrente ou falha de conexão. Baixe o backup antes de sair.")
+        return False, "Alterações apenas na sessão; banco não confirmado."
 
 def carregar_de_disco_se_existir():
-    pass
+    entrar_workspace()
 
 def hex_to_rgb(hex_color):
     hex_color = hex_color.lstrip("#")
@@ -770,7 +881,14 @@ with st.sidebar:
     )
     st.divider()
     st.markdown("### 💾 Backup e Restauração")
-    st.warning("Os dados ficam nesta sessão. Antes de fechar ou atualizar o aplicativo, baixe um backup. A restauração recupera também as duas logomarcas.")
+    st.caption("Backup de segurança: contém também as duas logomarcas.")
+    if api_config():
+        if st.button("Salvar tudo no banco"):
+            ok, msg = salvar_em_disco()
+            if ok:
+                st.success(msg)
+    else:
+        st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
     st.download_button(
         label="⬇️ Baixar Backup (.json)",
         data=serializar_estado_json().encode("utf-8"),
@@ -1255,3 +1373,7 @@ elif modulo == "Calendário acadêmico":
         st.dataframe(resumo, hide_index=True)
         st.bar_chart(resumo.set_index("Dia")["Dias disponíveis"])
         st.caption("Projeção de segunda a sexta; sábados especiais e eventos sem suspensão não são contabilizados como aulas regulares.")
+
+# Persiste alterações confirmadas pelos módulos, inclusive os que não chamam salvar_em_disco.
+if api_config() and st.session_state.get("_workspace_loaded"):
+    salvar_em_disco()
