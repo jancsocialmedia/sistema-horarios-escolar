@@ -1474,25 +1474,25 @@ elif modulo == "Consulta de horários":
                     if not any(intervals_overlap(time_to_min(pausa[0]),time_to_min(pausa[1]),time_to_min(x),time_to_min(y)) for x,y in pares):
                         pausas.add(pausa)
             linhas=sorted(pares|pausas,key=lambda p:(time_to_min(p[0]),time_to_min(p[1])))
-            partes=['<div style="overflow-x:auto;margin-bottom:20px"><table style="width:100%;min-width:650px;border-collapse:separate;border-spacing:4px;table-layout:fixed;font-size:14px"><thead><tr>']
+            partes=['<div style="overflow-x:auto;margin-bottom:12px"><table style="width:100%;min-width:650px;border-collapse:separate;border-spacing:3px;table-layout:fixed;font-size:16px"><thead><tr>']
             for titulo in ["Horário","Seg","Ter","Qua","Qui","Sex"]:
-                partes.append('<th style="background:#183451;color:white;padding:12px 5px;border-radius:5px;text-align:center">'+titulo+'</th>')
+                partes.append('<th style="background:#183451;color:white;padding:8px 4px;border-radius:5px;text-align:center">'+titulo+'</th>')
             partes.append('</tr></thead><tbody>')
             for ini,fim in linhas:
-                partes.append('<tr><th style="text-align:center;font-size:12px;white-space:nowrap;padding:8px 2px">'+html.escape(ini+'–'+fim)+'</th>')
+                partes.append('<tr><th style="text-align:center;font-size:14px;white-space:nowrap;padding:5px 2px">'+html.escape(ini+'–'+fim)+'</th>')
                 for dia in DIAS_SEMANA:
                     itens=g[(g["Dia"]==dia)&(g["Horario"].astype(str).str.strip()==ini+" - "+fim)]
                     if (ini,fim) in pausas:
-                        conteudo='<div style="background:#E5E7EB;color:#374151;border-radius:6px;padding:16px 4px;text-align:center">Intervalo</div>'
+                        conteudo='<div style="background:#E5E7EB;color:#374151;border-radius:6px;padding:9px 4px;text-align:center">Intervalo</div>'
                     elif itens.empty:
-                        conteudo='<div style="background:#F1F5F9;color:#64748B;border-radius:6px;padding:16px 4px;text-align:center">—</div>'
+                        conteudo='<div style="background:#F1F5F9;color:#64748B;border-radius:6px;padding:9px 4px;text-align:center">—</div>'
                     else:
                         cards=[]
                         for _,e in itens.iterrows():
                             disc=str(e["Disciplina"])
                             cor=cores.get(disc,paleta[sum(ord(c) for c in disc)%len(paleta)])
-                            prof='<div style="font-size:11px;margin-top:4px">'+html.escape(str(e["Professor"]))+'</div>' if mostrar_prof else ''
-                            cards.append('<div style="background:'+cor+';color:#172033;border-radius:6px;padding:12px 4px;text-align:center;min-height:48px;overflow-wrap:anywhere">'+html.escape(nomes.get(disc,disc))+prof+'</div>')
+                            prof='<div style="font-size:13px;margin-top:2px">'+html.escape(str(e["Professor"]))+'</div>' if mostrar_prof else ''
+                            cards.append('<div style="background:'+cor+';color:#172033;border-radius:6px;padding:6px 4px;text-align:center;min-height:32px;overflow-wrap:anywhere">'+html.escape(nomes.get(disc,disc))+prof+'</div>')
                         conteudo="".join(cards)
                     partes.append('<td style="padding:0;vertical-align:middle">'+conteudo+'</td>')
                 partes.append('</tr>')
