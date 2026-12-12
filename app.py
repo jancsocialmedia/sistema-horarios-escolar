@@ -12,7 +12,9 @@ import base64
 import re
 import urllib.request
 import urllib.error
+import urllib.parse
 import time
+import uuid
 from datetime import datetime
 
 # ==============================================================================
@@ -268,6 +270,125 @@ def token_atual():
         auth = novo
     return auth["access_token"]
 
+def situacao_licenca(licenca,agora=None):
+    agora = pd.Timestamp.now(tz="UTC") if agora is None else pd.Timestamp(agora)
+    if not licenca:
+        return "Sem licença"
+    modo=licenca.get("modalidade")
+    if modo=="piloto":
+        return "Piloto"
+    if modo=="suspensa":
+        return "Suspensa"
+    if modo not in ("demonstracao","mensal"):
+        return "Sem licença"
+    inicio=pd.to_datetime(licenca.get("inicio_em"),utc=True,errors="coerce")
+    fim=pd.to_datetime(licenca.get("validade_ate"),utc=True,errors="coerce")
+    if pd.isna(inicio) or pd.isna(fim) or agora<inicio:
+        return "Pendente"
+    if agora>=fim:
+        return "Vencida"
+    return "Demonstração" if modo=="demonstracao" else "Ativa"
+
+def painel_comercial(token,usuario):
+    st.title("Administração comercial")
+    st.caption("Painel exclusivo da proprietária. Não dá acesso aos horários das instituições sem vínculo próprio.")
+    inst=api_request("/rest/v1/instituicoes?select=id,nome&order=nome",token=token) or []
+    lic=api_request("/rest/v1/licencas_institucionais?select=*",token=token) or []
+    membros=api_request("/rest/v1/instituicao_membros?select=instituicao_id,usuario_id,papel",token=token) or []
+    por_id={l["instituicao_id"]:l for l in lic}
+    linhas=[]
+    for i in inst:
+        l=por_id.get(i["id"],{})
+        linhas.append({"Instituição":i["nome"],"Situação":situacao_licenca(l),"Usuários":sum(m["instituicao_id"]==i["id"] for m in membros),"Limite":l.get("limite_usuarios",0),"Unidades contratadas":l.get("limite_unidades",0),"Mensalidade (R$)":l.get("mensalidade_centavos",0)/100,"Vencimento":pd.Timestamp(l["validade_ate"]).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y %H:%M") if l.get("validade_ate") else "—","Origem":l.get("origem","—")})
+    c=st.columns(4)
+    c[0].metric("Instituições",len(inst))
+    c[1].metric("Mensais ativas",sum(x["Situação"]=="Ativa" for x in linhas))
+    c[2].metric("Em teste",sum(x["Situação"]=="Demonstração" for x in linhas))
+    c[3].metric("Vencidas / suspensas",sum(x["Situação"] in ("Vencida","Suspensa","Sem licença") for x in linhas))
+    if linhas:
+        st.dataframe(pd.DataFrame(linhas),hide_index=True,use_container_width=True)
+        st.caption("Valores cadastrados são contratuais, não confirmação de receita recebida. A cobrança Hotmart ainda não está conectada.")
+    with st.expander("Cadastrar instituição"):
+        nome=st.text_input("Nome da instituição",key="com_nova_inst")
+        if st.button("Criar instituição sem licença",disabled=not nome.strip(),key="com_criar_inst"):
+            if len(nome.strip())>200:
+                st.error("Use até 200 caracteres.")
+            else:
+                api_request("/rest/v1/instituicoes","POST",{"id":str(uuid.uuid4()),"nome":nome.strip()},token,"return=representation")
+                st.rerun()
+    if not inst:
+        return
+    nomes={i["id"]:i["nome"] for i in inst}
+    escolhido=st.selectbox("Instituição para administrar",list(nomes),format_func=lambda i:nomes[i],key="com_inst")
+    l=por_id.get(escolhido,{})
+    vinculados=[m for m in membros if m["instituicao_id"]==escolhido]
+    st.markdown("#### Licença e capacidade")
+    st.info("Situação atual: "+situacao_licenca(l))
+    with st.form("com_licenca_"+escolhido):
+        modos={"piloto":"Piloto interno (sem vencimento)","demonstracao":"Demonstração (72 horas a partir da liberação)","mensal":"Assinatura mensal","suspensa":"Suspensa"}
+        modo=st.selectbox("Modalidade",list(modos),index=list(modos).index(l.get("modalidade","suspensa")),format_func=lambda v:modos[v])
+        limite=st.number_input("Usuários contratados",min_value=max(1,len(vinculados)),max_value=1000,step=1,value=max(1,len(vinculados),int(l.get("limite_usuarios",1))))
+        unidades=st.number_input("Unidades contratadas (registro comercial)",min_value=1,max_value=1000,step=1,value=int(l.get("limite_unidades",1)))
+        valor=st.number_input("Mensalidade (R$)",min_value=0.0,step=10.0,format="%.2f",value=float(l.get("mensalidade_centavos",0))/100)
+        renovar=st.checkbox("Iniciar novo período / renovar",value=False,help="Demonstração: 72 horas contadas da liberação. Assinatura: informe a data final confirmada no pagamento.")
+        hoje=pd.Timestamp.now(tz="America/Sao_Paulo").date()
+        prazo=(pd.Timestamp(l["validade_ate"]).tz_convert("America/Sao_Paulo").date() if l.get("validade_ate") else (pd.Timestamp(hoje)+pd.DateOffset(months=1)).date())
+        fim=st.date_input("Data final da assinatura mensal (até 23h59)",value=prazo)
+        confirmar=st.checkbox("Confirmo a alteração desta licença.")
+        salvar=st.form_submit_button("Salvar licença",disabled=False)
+    if salvar:
+        if not confirmar:
+            st.error("Confirme a alteração.")
+        elif l.get("origem")=="hotmart":
+            st.error("Licenças vinculadas à Hotmart precisam de procedimento de conciliação próprio.")
+        else:
+            agora=pd.Timestamp.now(tz="UTC")
+            novo_periodo=renovar or modo!=l.get("modalidade")
+            inicio=agora.isoformat() if novo_periodo else l.get("inicio_em",agora.isoformat())
+            if modo=="demonstracao":
+                validade=(agora+pd.Timedelta(hours=72)).isoformat() if novo_periodo else l.get("validade_ate")
+            elif modo=="mensal":
+                validade=(pd.Timestamp(fim,tz="America/Sao_Paulo")+pd.Timedelta(days=1)).isoformat() if novo_periodo else l.get("validade_ate")
+            else:
+                validade=None
+            if modo in ("mensal","demonstracao") and (not validade or pd.Timestamp(validade)<=pd.Timestamp(inicio)):
+                st.error("Validade deve ser posterior à data inicial.")
+            else:
+                corpo={"instituicao_id":escolhido,"modalidade":modo,"limite_usuarios":int(limite),"limite_unidades":int(unidades),"mensalidade_centavos":int(round(valor*100)),"inicio_em":inicio,"validade_ate":validade,"origem":"manual"}
+                if l:
+                    # Comparação de revisão evita substituir uma renovação concorrente.
+                    filtro=urllib.parse.quote(str(l["atualizado_em"]),safe="")
+                    res=api_request("/rest/v1/licencas_institucionais?instituicao_id=eq."+escolhido+"&atualizado_em=eq."+filtro,"PATCH",corpo,token,"return=representation")
+                else:
+                    res=api_request("/rest/v1/licencas_institucionais","POST",corpo,token,"return=representation")
+                if not res:
+                    st.error("Não foi possível confirmar a alteração. Atualize a página.")
+                else:
+                    st.rerun()
+    st.markdown("#### Usuários autorizados")
+    st.caption("O limite é aplicado no banco. Por enquanto, o cadastro da conta de autenticação é feito pelo administrador no Supabase; use o identificador da conta para vinculá-la. Não compartilhe senhas.")
+    st.metric("Vagas utilizadas",str(len(vinculados))+" / "+str(l.get("limite_usuarios",0)))
+    if vinculados:
+        st.dataframe(pd.DataFrame(vinculados)[["usuario_id","papel"]],hide_index=True,use_container_width=True)
+    with st.expander("Vincular conta existente"):
+        uid=st.text_input("ID da conta (UUID)",key="com_uid_"+escolhido)
+        papel=st.selectbox("Permissão",["admin","editor"],format_func=lambda p:"Administrador institucional" if p=="admin" else "Editor",key="com_papel_"+escolhido)
+        if st.button("Autorizar usuário",disabled=not l or len(vinculados)>=l.get("limite_usuarios",0) or not uid.strip(),key="com_autorizar"):
+            try:
+                uid=str(uuid.UUID(uid.strip()))
+                api_request("/rest/v1/instituicao_membros","POST",{"instituicao_id":escolhido,"usuario_id":uid,"papel":papel},token,"return=representation")
+                st.rerun()
+            except Exception:
+                st.error("Conta inexistente, vínculo duplicado ou limite contratado atingido.")
+    removiveis=[m["usuario_id"] for m in vinculados if m["usuario_id"]!=usuario]
+    if removiveis:
+        with st.expander("Revogar acesso"):
+            alvo=st.selectbox("Conta autorizada",removiveis,key="com_revogar_"+escolhido)
+            conf=st.checkbox("Confirmo a remoção do acesso desta conta.",key="com_revogar_confirmar_"+escolhido)
+            if st.button("Revogar acesso",disabled=not conf):
+                api_request("/rest/v1/instituicao_membros?instituicao_id=eq."+escolhido+"&usuario_id=eq."+alvo,"DELETE",token=token)
+                st.rerun()
+
 def entrar_workspace():
     if not api_config():
         st.warning("Ambiente temporário: configure SUPABASE_URL e SUPABASE_PUBLISHABLE_KEY nos Secrets do Streamlit. Não insira dados pessoais neste modo.")
@@ -299,7 +420,14 @@ def entrar_workspace():
         st.rerun()
     try:
         token = token_atual()
-        membros = api_request("/rest/v1/instituicao_membros?select=instituicao_id,papel,instituicoes(nome)", token=token)
+        usuario=str(uuid.UUID(st.session_state["_auth"]["user"]["id"]))
+        gestor=bool(api_request("/rest/v1/administradores_plataforma?select=usuario_id&usuario_id=eq."+usuario,token=token))
+        if gestor:
+            ambiente=st.sidebar.radio("Ambiente",["Instituição","Administração comercial"],key="_ambiente")
+            if ambiente=="Administração comercial":
+                painel_comercial(token,usuario)
+                st.stop()
+        membros = api_request("/rest/v1/instituicao_membros?select=instituicao_id,papel,instituicoes(nome)&usuario_id=eq."+usuario, token=token) or []
         editores = [m for m in membros if m["papel"] in ("admin","editor")]
         if not editores:
             st.warning("Conta sem vínculo institucional de edição. Solicite autorização ao administrador.")
@@ -307,10 +435,28 @@ def entrar_workspace():
         ids = [m["instituicao_id"] for m in editores]
         nomes = {m["instituicao_id"]:m["instituicoes"]["nome"] for m in editores}
         escolhido = st.sidebar.selectbox("Instituição", ids, format_func=lambda v: nomes[v], key="_workspace")
+        licencas=api_request("/rest/v1/licencas_institucionais?select=*&instituicao_id=eq."+escolhido,token=token) or []
+        licenca=licencas[0] if licencas else {}
+        situacao=situacao_licenca(licenca)
+        if situacao not in ("Piloto","Demonstração","Ativa"):
+            for k in list(st.session_state.keys()):
+                if k not in ("_auth","_workspace","_ambiente"):
+                    del st.session_state[k]
+            st.title("Licença "+situacao.lower())
+            st.warning("O acesso operacional está bloqueado. Os dados da instituição permanecem armazenados. Solicite renovação ou a orientação administrativa para recuperação dos dados.")
+            st.stop()
+        st.sidebar.caption("Licença: "+situacao)
+        if licenca.get("validade_ate"):
+            restante=pd.Timestamp(licenca["validade_ate"])-pd.Timestamp.now(tz="UTC")
+            fim=pd.Timestamp(licenca["validade_ate"]).tz_convert("America/Sao_Paulo")
+            st.sidebar.caption("Vencimento: "+fim.strftime("%d/%m/%Y %H:%M"))
+            if restante<=pd.Timedelta(days=7):
+                st.sidebar.warning("Licença próxima do vencimento. Renove e baixe seu backup antes do bloqueio.")
+        st.session_state["_licenca_situacao"]=situacao
         if st.session_state.get("_workspace_loaded") != escolhido:
             # Não herdar dados de outro usuário/instituição.
             for k in list(st.session_state.keys()):
-                if k not in ("_auth","_workspace"):
+                if k not in ("_auth","_workspace","_ambiente","_licenca_situacao"):
                     del st.session_state[k]
             init_session_state()
             linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao,atualizado_em&instituicao_id=eq." + escolhido, token=token)
@@ -1889,7 +2035,7 @@ with st.sidebar:
         else:
             st.warning("Gravação pendente de confirmação.")
     st.divider()
-    st.caption("Ambiente de avaliação • sem assinatura ativa")
+    st.caption("Licença: "+str(st.session_state.get("_licenca_situacao","Ambiente temporário")))
     st.caption("🕒 **Relógio Único:** 07:20 às 18:40 (Cruzamento exato de intervalos).")
 
 # ==============================================================================
