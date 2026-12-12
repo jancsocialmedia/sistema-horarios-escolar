@@ -1612,6 +1612,43 @@ def consultar_cadastro_unidades():
     coordenadores=api_request("/rest/v1/coordenadores_cadastro?select=*&instituicao_id=eq."+inst+"&order=nome",token=token) or []
     return unidades,coordenadores
 
+def segmento_remuneracao(segmento):
+    # A classificação vem da turma efetivamente coberta, não do cargo do substituto.
+    t=texto_celula(segmento).casefold()
+    if t.startswith(("médio","medio","ensino médio","ensino medio")):
+        return "Ensino Médio"
+    if re.match(r"^(?:ensino\s+)?fund(?:amental)?\s+(?:ii|2)(?:\s|$)",t) or "anos finais" in t:
+        return "Ensino Fundamental II"
+    if re.match(r"^(?:ensino\s+)?fund(?:amental)?\s+(?:i|1)(?:\s|$)",t) or "anos iniciais" in t:
+        return "Ensino Fundamental I"
+    if t.startswith(("infantil","educação infantil","educacao infantil")):
+        return "Educação Infantil"
+    if t in ("fundamental","ensino fundamental"):
+        return "Fundamental — etapa a conferir"
+    return "Segmento a conferir"
+
+def resumo_substituicoes_segmentos(profs,registros):
+    """Uma linha por docente e segmento, incluindo zeros.
+    Não converte 50 minutos em 50/60 de uma hora-aula remunerada."""
+    segmentos=["Educação Infantil","Ensino Fundamental I","Ensino Fundamental II","Ensino Médio"]
+    linhas=registros.to_dict("records")
+    for r in linhas:
+        seg=segmento_remuneracao(r.get("Segmento"))
+        if seg not in segmentos:
+            segmentos.append(seg)
+    nomes=sorted({texto_celula(p) for p in profs.get("Professor",[]) if texto_celula(p)} |
+                 {texto_celula(r.get("Substituto")) for r in linhas if texto_celula(r.get("Substituto"))},key=str.casefold)
+    saida=[]
+    for p in nomes:
+        for seg in segmentos:
+            itens=[r for r in linhas if texto_celula(r.get("Substituto"))==p and segmento_remuneracao(r.get("Segmento"))==seg]
+            realizadas=[r for r in itens if r.get("Status")=="Realizada"]
+            validas=[r for r in realizadas if pd.notna(r.get("Minutos")) and float(r["Minutos"])==50]
+            minutos=sum(int(r["Minutos"]) for r in realizadas if pd.notna(r.get("Minutos")))
+            pendentes=len(realizadas)-len(validas) if seg in segmentos[:4] else len(realizadas)
+            saida.append({"Professor":p,"Segmento":seg,"Confirmadas":sum(r.get("Status")=="Confirmada" for r in itens),"Realizadas":len(realizadas),"Canceladas":sum(r.get("Status")=="Cancelada" for r in itens),"Horas-aula de 50 min":len(validas),"Minutos realizados":minutos,"Conferir antes da folha":pendentes})
+    return pd.DataFrame(saida,columns=["Professor","Segmento","Confirmadas","Realizadas","Canceladas","Horas-aula de 50 min","Minutos realizados","Conferir antes da folha"])
+
 def resumo_substituicoes_docentes(profs,registros):
     """Inclui a lista inteira de docentes, inclusive zeros e antigos nomes
     preservados no histórico. Conta tempos de aula, não eventos de ausência."""
@@ -1628,8 +1665,9 @@ def resumo_substituicoes_docentes(profs,registros):
         realizadas=[r for r in recebidas if r.get("Status")=="Realizada"]
         ausencias=[r for r in linhas if p in nomes_docentes(texto_celula(r.get("Titular"))) and r.get("Status") in ("Confirmada","Realizada")]
         minutos=sum(int(r["Minutos"]) for r in realizadas)
-        saida.append({"Professor":p,"Confirmadas":sum(r.get("Status")=="Confirmada" for r in recebidas),"Realizadas":len(realizadas),"Canceladas":sum(r.get("Status")=="Cancelada" for r in recebidas),"Minutos realizados":minutos,"Horas realizadas":f"{minutos//60}h{minutos%60:02d}","Aulas próprias com cobertura ativa":len(ausencias)})
-    return pd.DataFrame(saida,columns=["Professor","Confirmadas","Realizadas","Canceladas","Minutos realizados","Horas realizadas","Aulas próprias com cobertura ativa"])
+        contagem={s:sum(segmento_remuneracao(r.get("Segmento"))==s and pd.notna(r.get("Minutos")) and float(r["Minutos"])==50 for r in realizadas) for s in ("Educação Infantil","Ensino Fundamental I","Ensino Fundamental II","Ensino Médio")}
+        saida.append({"Professor":p,"Infantil (h/a)":contagem["Educação Infantil"],"Fund. I (h/a)":contagem["Ensino Fundamental I"],"Fund. II (h/a)":contagem["Ensino Fundamental II"],"Médio (h/a)":contagem["Ensino Médio"],"Total h/a de 50 min":sum(contagem.values()),"Conferir antes da folha":len(realizadas)-sum(contagem.values()),"Confirmadas":sum(r.get("Status")=="Confirmada" for r in recebidas),"Realizadas":len(realizadas),"Canceladas":sum(r.get("Status")=="Cancelada" for r in recebidas),"Minutos realizados":minutos,"Horas realizadas":f"{minutos//60}h{minutos%60:02d}","Aulas próprias com cobertura ativa":len(ausencias)})
+    return pd.DataFrame(saida,columns=["Professor","Infantil (h/a)","Fund. I (h/a)","Fund. II (h/a)","Médio (h/a)","Total h/a de 50 min","Conferir antes da folha","Confirmadas","Realizadas","Canceladas","Minutos realizados","Horas realizadas","Aulas próprias com cobertura ativa"])
 
 def identidade_responsavel_substituicao():
     u=st.session_state.get("_auth",{}).get("user",{})
@@ -2874,13 +2912,21 @@ elif modulo == "Relatórios de substituições":
         c[2].metric("Minutos realizados",int(pd.to_numeric(realizadas.Minutos,errors="coerce").fillna(0).sum()))
         detalhe=df.drop(columns=["Responsavel_ID"],errors="ignore")
         resumo=resumo_substituicoes_docentes(st.session_state.professores_df,df)
-        st.subheader("Todos os professores — resumo nominal")
+        por_segmento=resumo_substituicoes_segmentos(st.session_state.professores_df,df)
+        st.subheader("Todos os professores — horas-aula por segmento")
+        st.caption("Uma aula realizada de 50 minutos = uma hora-aula. O segmento é o da turma substituída. As horas-relógio são informativas, não base de remuneração. Nenhum valor de folha ou DSR é calculado.")
+        if resumo["Conferir antes da folha"].sum()>0:
+            st.warning("Há coberturas com duração diferente de 50 minutos ou segmento não identificado. Confira antes de encaminhar ao DP.")
         st.caption("Aulas próprias com cobertura ativa = aulas do titular com cobertura confirmada ou realizada. Realizadas = tempos assumidos como substituto.")
         st.dataframe(resumo,hide_index=True,use_container_width=True)
         st.subheader("Detalhamento das substituições")
         st.dataframe(detalhe.drop(columns=["Unidade_ID","Coordenador_ID"],errors="ignore"),hide_index=True,use_container_width=True)
-        por_coord=realizadas.groupby(["Coordenador","Substituto","Responsavel"],dropna=False).agg(Tempos=("ID","size"),Minutos=("Minutos","sum")).reset_index()
-        st.download_button("Baixar relatório do período (Excel)",gerar_excel_bytes({"Professores":resumo,"Substituicoes":detalhe.drop(columns=["Unidade_ID","Coordenador_ID"],errors="ignore"),"Por coordenador":por_coord}),file_name=f"substituicoes_{inicio}_{fim}.xlsx")
+        realizadas=realizadas.copy()
+        realizadas["Segmento de pagamento"]=realizadas["Segmento"].map(segmento_remuneracao)
+        por_coord=realizadas.groupby(["Coordenador","Substituto","Responsavel","Segmento de pagamento"],dropna=False).agg(Tempos=("ID","size"),Minutos=("Minutos","sum")).reset_index()
+        with st.expander("Conferir por segmento e situação"):
+            st.dataframe(por_segmento,hide_index=True,use_container_width=True)
+        st.download_button("Baixar relatório do período (Excel)",gerar_excel_bytes({"Professores":resumo,"Por segmento":por_segmento,"Substituicoes":detalhe.drop(columns=["Unidade_ID","Coordenador_ID"],errors="ignore"),"Por coordenador":por_coord}),file_name=f"substituicoes_{inicio}_{fim}.xlsx")
 
 elif modulo == "Acompanhamentos pedagógicos":
     st.title("Acompanhamento pedagógico")
