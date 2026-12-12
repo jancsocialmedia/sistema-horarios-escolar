@@ -730,7 +730,7 @@ def salvar_previa(modulo,previa):
             return False,"Salve os cadastros antes de calcular uma prévia permanente. Esta proposta ficou apenas na sessão."
         campos=("grade","coord","diff") if modulo=="regular" else ("df",)
         conteudo={k:quadro_previa(previa[k]) for k in campos}
-        for k in ("modo","iguais","msg","salas"):
+        for k in ("modo","iguais","msg","salas","preferir_proximidade"):
             if k in previa:
                 conteudo[k]=previa[k]
         corpo={"instituicao_id":st.session_state["_workspace_loaded"],"usuario_id":st.session_state["_auth"]["user"]["id"],"modulo":modulo,"geracao_id":previa["geracao_id"],"revisao_base":previa["rev"],"hash_base":previa["hash_base"],"conteudo":conteudo}
@@ -1801,7 +1801,53 @@ def conflitos_integrados(grade,coord,ap,esc,externos,professores,turmas,bloqueio
                     erros.append({"Modulo A":e["tipo"],"Modulo B":f["tipo"],"Dia":dia,"Recurso":recurso,"Evento A":e["rotulo"],"Evento B":f["rotulo"],"Problema":problema})
     return pd.DataFrame(erros,columns=["Modulo A","Modulo B","Dia","Recurso","Evento A","Evento B","Problema"]).drop_duplicates().reset_index(drop=True)
 
-def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloqueios,salas,intervalo):
+def comparar_regular_acompanhamento(grade,acompanhamentos,turmas,historico=False):
+    """Diagnóstico observacional; padrões não são restrições obrigatórias."""
+    colunas=["Professor","Professor comparado","Disciplina","Séries","Turno de origem","Dia","Início","Fim","Sala","Docente na grade","Aulas no mesmo dia","Aulas no turno de origem no dia","Séries com vínculo na disciplina","Choque docente","Choque sala","Menor distância regular (min)","Situação"]
+    linhas=[]
+    reg=[]
+    series=dict(zip(turmas["Turma"],turmas["Serie"]))
+    for g in grade.to_dict("records"):
+        a,b=ler_intervalo(*str(g["Horario"]).split(" - ",1))
+        reg.append(dict(g,_a=a,_b=b,_profs=set(nomes_docentes(g["Professor"])),_serie=series.get(g["Turma"],"")))
+    conhecidos={p for g in reg for p in g["_profs"]}
+    for r in acompanhamentos.to_dict("records"):
+        p=texto_celula(r.get("Professor"))
+        antigo=texto_celula(r.get("Professor_Origem"))
+        comparado=antigo if historico and antigo in conhecidos else p
+        vinculados=[g for g in reg if comparado in g["_profs"]]
+        alvo={x.strip() for x in texto_celula(r.get("Series_Atendidas")).split(",") if x.strip()}
+        origem=texto_celula(r.get("Turno_Origem"))
+        disc=texto_celula(r.get("Disciplina"))
+        d=texto_celula(r.get("Dia"))
+        mesmo=[g for g in vinculados if g["Dia"]==d]
+        origens=[g for g in mesmo if g["Turno"]==origem]
+        ligadas={g["_serie"] for g in vinculados if g["Turno"]==origem and g["Disciplina"]==disc}&alvo
+        try:
+            a,b=ler_intervalo(r.get("Inicio"),r.get("Fim"))
+            if d not in DIAS_SEMANA:
+                raise ValueError("Dia inválido")
+            choque=any(intervals_overlap(a,b,g["_a"],g["_b"]) for g in mesmo)
+            sala=texto_celula(r.get("Sala"))
+            choque_sala=bool(sala and any(g["Dia"]==d and texto_celula(g["Sala"])==sala and intervals_overlap(a,b,g["_a"],g["_b"]) for g in reg))
+            lacuna=min((max(0,a-g["_b"],g["_a"]-b) for g in mesmo),default=None)
+            situacao="Conferir choque" if choque or choque_sala else "Sem correspondência nominal" if not vinculados else "Sem choque na grade regular"
+        except (ValueError,TypeError,KeyError):
+            choque=choque_sala=None
+            lacuna=None
+            situacao="Horário de referência a conferir"
+        linhas.append({"Professor":p,"Professor comparado":comparado,"Disciplina":disc,"Séries":texto_celula(r.get("Series_Atendidas")),"Turno de origem":origem,"Dia":d,"Início":texto_celula(r.get("Inicio")),"Fim":texto_celula(r.get("Fim")),"Sala":texto_celula(r.get("Sala")),"Docente na grade":bool(vinculados),"Aulas no mesmo dia":len({(g["_a"],g["_b"]) for g in mesmo}),"Aulas no turno de origem no dia":len({(g["_a"],g["_b"]) for g in origens}),"Séries com vínculo na disciplina":", ".join(sorted(ligadas)),"Choque docente":choque,"Choque sala":choque_sala,"Menor distância regular (min)":lacuna,"Situação":situacao})
+    return pd.DataFrame(linhas,columns=colunas)
+
+def custo_proximidade_acompanhamento(evento,regulares):
+    """Preferência por dias de trabalho e menor intervalo ocioso."""
+    mesmo=[f for f in regulares if f["dia"]==evento["dia"] and evento["professores"]&f["professores"]]
+    if not mesmo:
+        return 16
+    distancia=min(max(0,evento["a"]-f["b"],f["a"]-evento["b"]) for f in mesmo)
+    return min(15,distancia//20)
+
+def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloqueios,salas,intervalo,preferir_proximidade=True):
     if df.empty:
         return None,"Cadastre os acompanhamentos."
     salas=sorted({texto_celula(x) for x in salas if texto_celula(x)})
@@ -1821,6 +1867,7 @@ def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloquei
     recursos={}
     custo=[]
     bloqueios_lista=bloqueios.to_dict("records")
+    regulares=[f for f in fixos if f["tipo"]=="Regular"]
     def eh_bloqueado(e):
         for r in bloqueios_lista:
             if r["Professor"] in e["professores"] and r["Dia"]==e["dia"]:
@@ -1869,8 +1916,8 @@ def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloquei
                 recursos.setdefault(chave,[]).append(iv)
             e["var"]=v
             custo.append((40*int(c["Dia"]!=r.get("Dia"))+20*int(c["Inicio"]!=r.get("Inicio"))+5*int(c["Sala"]!=r.get("Sala")))*v)
-            if not any(f["dia"]==e["dia"] and bool(e["professores"] & f["professores"]) for f in fixos):
-                custo.append(10*v)
+            if preferir_proximidade:
+                custo.append(custo_proximidade_acompanhamento(e,regulares)*v)
             recursos.setdefault(("candidatos_prof",p),[]).append(e)
         if not vs:
             return None,f"Sem horário viável para {p}, {r.get('Disciplina','')}, {r.get('Series_Atendidas','')}. "+ultimo_erro
@@ -3069,14 +3116,43 @@ elif modulo == "Acompanhamentos pedagógicos":
     padrao_salas=[x for x in recuperada.get("salas",[]) if x in todas_salas] if recuperada else ref_salas
     salas=st.multiselect("Salas autorizadas para o cálculo",todas_salas,default=padrao_salas,key="ap_salas")
     st.caption("Confira as salas selecionadas. A ocupação da grade regular é respeitada. Salve as alterações no rascunho antes de calcular.")
+    preferir=st.checkbox("Preferir dias de aula regular do professor e reduzir intervalos ociosos",value=True,key="ap_proximidade")
+    st.caption("Preferência flexível: preservação da referência tem prioridade no custo. Nenhuma regra obrigatória é inferida dos horários antigos.")
+    with st.expander("Comparação de horários e parâmetros",expanded=True):
+        try:
+            quadros={}
+            historica=st.session_state.grade_historica_df
+            ref=st.session_state.plantoes_referencia_df
+            if not historica.empty and not ref.empty:
+                hist=comparar_regular_acompanhamento(historica,ref,turmas,historico=True)
+                quadros["Histórico"]=hist
+                reconhecidos=hist[hist["Docente na grade"]]
+                st.markdown("**Padrões históricos observados**")
+                c=st.columns(3)
+                c[0].metric("Registros de referência",len(hist))
+                c[1].metric("Docente identificado",len(reconhecidos))
+                c[2].metric("Mesmo dia de aula",int((reconhecidos["Aulas no mesmo dia"]>0).sum()))
+                st.caption("Comparação nominal com a grade histórica; registros por série, não sessões únicas. Divergências de nomes ou vínculos exigem revisão.")
+                st.dataframe(hist,hide_index=True,use_container_width=True)
+            if not base.empty and not df.empty:
+                comp=comparar_regular_acompanhamento(base,df,turmas)
+                quadros["Base atual"]=comp
+                st.markdown("**Rascunho confrontado com a "+("referência regular conciliada" if sem_grade else "grade regular aprovada")+"**")
+                st.dataframe(comp,hide_index=True,use_container_width=True)
+            if quadros:
+                st.download_button("Exportar comparação",gerar_excel_bytes(quadros),file_name="comparacao_regular_acompanhamentos.xlsx")
+            else:
+                st.info("Importe a grade e os acompanhamentos para analisar os padrões.")
+        except (ValueError,TypeError,KeyError) as e:
+            st.warning("Confira os dados da comparação: "+str(e))
     if st.button("Calcular acompanhamentos",type="primary",disabled=not salas or base.empty):
         with st.spinner("Calculando apenas os acompanhamentos..."):
             try:
-                proposta,msg=gerar_acompanhamentos(df,base,coord,esc,ext,profs,turmas,bloq,salas,intervalo)
+                proposta,msg=gerar_acompanhamentos(df,base,coord,esc,ext,profs,turmas,bloq,salas,intervalo,preferir_proximidade=preferir)
                 if proposta is None:
                     st.error(msg)
                 else:
-                    ok_r,msg_r=salvar_previa("acompanhamento",{"df":proposta,"msg":msg,"salas":list(salas)})
+                    ok_r,msg_r=salvar_previa("acompanhamento",{"df":proposta,"msg":msg,"salas":list(salas),"preferir_proximidade":preferir})
                     if not ok_r:
                         st.warning(msg_r)
             except (ValueError,TypeError,KeyError) as e:
@@ -3097,7 +3173,11 @@ elif modulo == "Acompanhamentos pedagógicos":
         st.caption("Salas utilizadas no cálculo: "+", ".join(previa.get("salas",[])))
         st.success(previa["msg"])
         st.dataframe(previa["df"],hide_index=True,use_container_width=True)
-        st.download_button("Baixar proposta de acompanhamentos",gerar_excel_bytes({"Proposta":previa["df"]}),file_name="acompanhamentos_previa.xlsx")
+        comp_previa=comparar_regular_acompanhamento(base,previa["df"],turmas)
+        st.caption("Preferência de proximidade aplicada: "+("Sim" if previa.get("preferir_proximidade",True) else "Não"))
+        with st.expander("Conferência da proposta com a grade regular"):
+            st.dataframe(comp_previa,hide_index=True,use_container_width=True)
+        st.download_button("Baixar proposta de acompanhamentos",gerar_excel_bytes({"Proposta":previa["df"],"Comparação regular":comp_previa}),file_name="acompanhamentos_previa.xlsx")
         confirmar=st.checkbox("Revisei os professores, as salas e os atendimentos.",key="ap_aprovar_"+str(previa.get("geracao_id",id(previa))))
         if st.button("Aprovar acompanhamentos",disabled=sem_grade or not confirmar):
             autorizada,motivo=previa_publicavel(previa)
