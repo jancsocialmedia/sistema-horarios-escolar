@@ -635,6 +635,73 @@ def calcular_carga_total_professores():
 def nomes_docentes(valor):
     return tuple(sorted(set(n.strip() for n in str(valor).split("/") if n.strip())))
 
+def consolidar_distribuicao(matriz,turmas):
+    if turmas["Turma"].duplicated().any():
+        raise ValueError("Há turmas duplicadas no cadastro.")
+    detalhe = matriz.reset_index(drop=True).copy()
+    detalhe["_vinculo"] = detalhe.index
+    detalhe = detalhe.merge(turmas[["Turma","Serie","Segmento","Turno"]],on="Turma",how="left",validate="many_to_one")
+    if detalhe[["Serie","Segmento","Turno"]].isna().any().any():
+        raise ValueError("Há vínculos sem turma ou série cadastrada.")
+    return detalhe[["_vinculo","Serie","Segmento","Turno","Turma","Disciplina","Professor","Aulas_Semana"]]
+
+def resumir_distribuicao(detalhe):
+    colunas = ["Serie","Turno","Disciplina","Professor","Turmas","Aulas por turma","Turma-tempos"]
+    registros = []
+    for (serie,turno,disc,prof),g in detalhe.groupby(["Serie","Turno","Disciplina","Professor"],sort=True,dropna=False):
+        q = g.groupby("Turma")["Aulas_Semana"].sum()
+        registros.append({"Serie":serie,"Turno":turno,"Disciplina":disc,"Professor":prof,"Turmas":", ".join(map(str,q.index)),"Aulas por turma":", ".join(str(t)+": "+str(int(v)) for t,v in q.items()),"Turma-tempos":int(q.sum())})
+    return pd.DataFrame(registros,columns=colunas)
+
+def substituir_docente_vinculos(matriz,grupos,fixas,turmas,professores,indices,origem,destino,intervalo):
+    """Troca pontual; propaga apenas grupos tocados e suas fixações, sem mudar carga."""
+    m = matriz.reset_index(drop=True).copy()
+    g = grupos.copy()
+    f = fixas.copy()
+    if origem==destino or origem not in set(professores["Professor"]) or destino not in set(professores["Professor"]):
+        raise ValueError("Escolha dois docentes distintos e cadastrados.")
+    slots = {r["Turma"]:obter_slots_ativos_turma(r) for _,r in turmas.iterrows()}
+    gl,gc = validar_grupos_compartilhados(m,g,slots)
+    alvos = set(indices)
+    if not alvos or not alvos.issubset(set(m.index)):
+        raise ValueError("Selecione vínculos curriculares válidos.")
+    grupos_alvo = set()
+    for i in list(alvos):
+        if origem not in nomes_docentes(m.loc[i,"Professor"]):
+            raise ValueError("O docente de origem não pertence a todos os vínculos selecionados.")
+        if i in gl:
+            grupos_alvo.add(gl[i])
+            alvos.update(gc[gl[i]][0])
+    cadastro = professores.set_index("Professor")
+    if not cadastro.index.is_unique:
+        raise ValueError("Existem professores duplicados.")
+    mudancas = []
+    def trocar(valor):
+        nomes = [n.strip() for n in str(valor).split("/")]
+        if destino in nomes:
+            raise ValueError("O novo professor já integra este agrupamento.")
+        return " / ".join(destino if n==origem else n for n in nomes)
+    for i in sorted(alvos):
+        r = m.loc[i]
+        turno = turmas.loc[turmas["Turma"]==r["Turma"],"Turno"].iloc[0]
+        if bool(cadastro.loc[destino,"Bloqueio_Manha" if turno=="Manhã" else "Bloqueio_Tarde"]):
+            raise ValueError("O novo docente tem bloqueio no turno de "+str(r["Turma"]))
+        antes = r["Professor"]
+        depois = trocar(antes)
+        mask = (f["Turma"]==r["Turma"]) & (f["Disciplina"]==r["Disciplina"]) & f["Professor"].map(lambda v:nomes_docentes(v)==nomes_docentes(antes))
+        f.loc[mask,"Professor"] = depois
+        m.loc[i,"Professor"] = depois
+        mudancas.append({"Turma":r["Turma"],"Disciplina":r["Disciplina"],"Professor anterior":antes,"Novo professor":depois,"Aulas_Semana":r["Aulas_Semana"],"Grupo":gl.get(i,""),"Fixações transferidas":int(mask.sum())})
+    for idx,r in g.iterrows():
+        if r["Grupo"] in grupos_alvo:
+            g.loc[idx,"Professor"] = trocar(r["Professor"])
+    chaves = [(r["Turma"],r["Disciplina"],nomes_docentes(r["Professor"])) for _,r in m.iterrows()]
+    if len(chaves)!=len(set(chaves)):
+        raise ValueError("A substituição criaria vínculos curriculares duplicados; ajuste a matriz primeiro.")
+    gl2,gc2 = validar_grupos_compartilhados(m,g,slots)
+    resolver_aulas_fixadas(f,m,slots,gl2,gc2,intervalo)
+    return m,g,f,pd.DataFrame(mudancas)
+
 def validar_grupos_compartilhados(matriz, grupos, slots_por_turma):
     # Um grupo possui uma linha curricular por turma. Cada encontro ocupa todos
     # os professores do grupo, sem multiplicar a carga pelo número de turmas.
@@ -1442,6 +1509,7 @@ with st.sidebar:
             "Aulas compartilhadas",
             "Turmas e salas físicas",
             "Professores e carga horária",
+            "Distribuição docente",
             "Regras e disponibilidade",
             "Acompanhamentos pedagógicos",
             "Escolinhas culturais e esportivas",
@@ -1612,6 +1680,85 @@ elif modulo == "Turmas e salas físicas":
 # ==============================================================================
 # MÓDULO 3: PROFESSORES E CARGA HORÁRIA
 # ==============================================================================
+elif modulo == "Distribuição docente":
+    st.title("Distribuição docente")
+    st.caption("Matriz curricular atual: consulte por série, turno, turma, disciplina ou professor. A referência histórica permanece intacta.")
+    matriz = st.session_state.matriz_df
+    turmas = st.session_state.turmas_df
+    try:
+        detalhe = consolidar_distribuicao(matriz,turmas)
+    except (ValueError,KeyError) as e:
+        st.error(str(e))
+        st.stop()
+    if detalhe.empty:
+        st.info("Nenhum vínculo curricular cadastrado.")
+    else:
+        filtros = st.columns(2)
+        recorte = detalhe.copy()
+        for i,(campo,rotulo) in enumerate([("Serie","Série"),("Turno","Turno"),("Turma","Turma"),("Disciplina","Disciplina")]):
+            with filtros[i%2]:
+                opcoes = sorted(recorte[campo].dropna().astype(str).unique())
+                selecionados = st.multiselect(rotulo,opcoes,key="dist_"+campo)
+                if selecionados:
+                    recorte = recorte[recorte[campo].isin(selecionados)]
+        docentes = sorted({p for v in recorte["Professor"] for p in nomes_docentes(v)})
+        selecionados = st.multiselect("Professor (inclusive em aulas compartilhadas)",docentes,key="dist_docentes")
+        if selecionados:
+            recorte = recorte[recorte["Professor"].map(lambda v:bool(set(nomes_docentes(v)) & set(selecionados)))]
+        resumo = resumir_distribuicao(recorte)
+        c = st.columns(3)
+        c[0].metric("Turmas",recorte["Turma"].nunique())
+        c[1].metric("Docentes",len({p for v in recorte["Professor"] for p in nomes_docentes(v)}))
+        c[2].metric("Aulas por turma somadas",int(recorte["Aulas_Semana"].sum()))
+        st.caption("Turma-tempos não equivalem à carga individual dos professores em aulas compartilhadas.")
+        t1,t2,t3 = st.tabs(["Por série e turno","Por turma","Substituir professor"])
+        exibicao = recorte.drop(columns="_vinculo").sort_values(["Serie","Turno","Turma","Disciplina","Professor"])
+        with t1:
+            st.dataframe(resumo,hide_index=True,use_container_width=True)
+        with t2:
+            st.dataframe(exibicao,hide_index=True,use_container_width=True)
+        st.download_button("Baixar distribuição filtrada (.xlsx)",gerar_excel_bytes({"Por serie e turno":resumo,"Por turma":exibicao}),file_name="distribuicao_docente.xlsx",key="dist_download")
+        with t3:
+            st.caption("Selecione o docente e os vínculos a substituir. Se houver agrupamentos, a mudança será estendida às turmas que compartilham a aula. Não altera outros compromissos, cadastro pessoal, histórico ou grade já publicada.")
+            lista_origem = sorted({p for v in recorte["Professor"] for p in nomes_docentes(v)})
+            if lista_origem:
+                origem = st.selectbox("Professor atual",lista_origem,key="dist_origem")
+                lista_destino = sorted(set(st.session_state.professores_df["Professor"].dropna().astype(str))-{origem})
+                if lista_destino:
+                    destino = st.selectbox("Novo professor",lista_destino,key="dist_destino")
+                    linhas = recorte[recorte["Professor"].map(lambda v:origem in nomes_docentes(v))].set_index("_vinculo")
+                    ids = st.multiselect("Vínculos que deseja substituir",linhas.index.tolist(),format_func=lambda i:str(linhas.loc[i,"Turma"])+" | "+str(linhas.loc[i,"Disciplina"])+" | "+str(linhas.loc[i,"Professor"])+" | "+str(linhas.loc[i,"Aulas_Semana"])+" aulas",key="dist_vinculos")
+                    if ids:
+                        try:
+                            nova_m,novo_g,novas_f,impacto = substituir_docente_vinculos(matriz,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df,turmas,st.session_state.professores_df,ids,origem,destino,int(st.session_state.regras["intervalo_min"]))
+                            st.markdown("#### Prévia da substituição")
+                            st.dataframe(impacto,hide_index=True,use_container_width=True)
+                            if len(impacto)>len(ids):
+                                st.warning("A seleção foi ampliada para preservar os agrupamentos.")
+                            if impacto["Fixações transferidas"].sum():
+                                st.warning("As fixações dos vínculos selecionados serão transferidas para o novo docente.")
+                            chave = str(st.session_state.get("_rev",0))+"_"+origem+"_"+destino+"_"+"_".join(map(str,sorted(ids)))
+                            confirmar = st.checkbox("Conferi todos os vínculos e autorizo a substituição exibida.",key="dist_conf_"+chave)
+                            if st.button("Salvar substituição",type="primary",disabled=not confirmar,key="dist_salvar"):
+                                anteriores=(st.session_state.matriz_df,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df)
+                                st.session_state.matriz_df,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df=nova_m,novo_g,novas_f
+                                ok,msg=salvar_em_disco()
+                                if ok:
+                                    st.session_state.pop("_previa_grade",None)
+                                    st.session_state["_dist_aviso"]="Substituição registrada. Calcule uma nova prévia para verificar a viabilidade dos horários."
+                                    st.rerun()
+                                else:
+                                    st.session_state.matriz_df,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df=anteriores
+                                    st.error("Substituição não gravada. Cadastros anteriores preservados.")
+                        except (ValueError,KeyError,TypeError) as e:
+                            st.error(str(e))
+                else:
+                    st.info("Cadastre outro professor antes de substituir.")
+            else:
+                st.info("Nenhum docente no filtro atual.")
+        if st.session_state.get("_dist_aviso"):
+            st.success(st.session_state.pop("_dist_aviso"))
+
 elif modulo == "Professores e carga horária":
     st.subheader("👩‍🏫 Corpo Docente, Bloqueios e Carga Horária Consolidada")
 
