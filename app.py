@@ -483,11 +483,12 @@ def painel_presenca():
         limite=pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=3)
         presentes=[p for p in pessoas if pd.Timestamp(p["ultimo_sinal"])>limite]
         st.caption(f"{len({p['usuario_id'] for p in presentes})} usuário(s) ativo(s) • {len(presentes)} sessão(ões)")
-        for p in presentes:
-            editando=bool(atual and p["sessao_id"]==atual["sessao_id"])
-            st.text(str(p["nome_exibicao"])+(" (você)" if p["sessao_id"]==sid else "")+" — "+("Editando" if editando else "Consultando"))
-            st.caption(str(p["modulo"]))
-        st.caption("Atualização a cada 30 segundos. Reserva expira após 8 minutos sem renovação.")
+        with st.expander("Sessões conectadas",expanded=False):
+            for p in presentes:
+                editando=bool(atual and p["sessao_id"]==atual["sessao_id"])
+                st.text(str(p["nome_exibicao"])+(" (você)" if p["sessao_id"]==sid else "")+" — "+("Editando" if editando else "Consultando"))
+                st.caption(str(p["modulo"]))
+            st.caption("Atualização a cada 30 segundos. Reserva expira após 8 minutos sem renovação.")
         if anterior!=minha:
             st.rerun()
     except Exception:
@@ -2216,72 +2217,68 @@ with st.sidebar:
         else:
             painel_presenca()
     edicao_liberada=not api_config() or bool(st.session_state.get("_edicao_ativa"))
-    st.markdown("### 🧭 Módulos do Sistema")
-    modulos=[
-            "Painel geral",
-            "Identidade visual",
-            "Calendário acadêmico",
-            "Importação de cadastros",
-            "Análise da grade histórica",
-            "Diagnóstico de conflitos",
-            "Aulas compartilhadas",
-            "Turmas e salas físicas",
-            "Professores e carga horária",
-            "Distribuição docente",
-            "Regras e disponibilidade",
-            "Acompanhamentos pedagógicos",
-            "Escolinhas culturais e esportivas",
-            "Geração da grade regular",
-            "Fixação e movimentação de aulas",
-            "Proteção de turnos e turmas",
-            "Outras unidades",
-            "Validação integrada",
-            "Consulta de horários",
-            "Impressão e relatórios",
-            "Histórico de versões"
-        ]
+    st.markdown("### Navegação")
+    categorias={
+        "Início":["Painel geral"],
+        "Cadastros":["Importação de cadastros","Calendário acadêmico","Turmas e salas físicas","Professores e carga horária","Distribuição docente","Regras e disponibilidade"],
+        "Grade regular":["Análise da grade histórica","Aulas compartilhadas","Geração da grade regular","Fixação e movimentação de aulas","Proteção de turnos e turmas"],
+        "Atividades e unidades":["Acompanhamentos pedagógicos","Escolinhas culturais e esportivas","Outras unidades"],
+        "Consultas e relatórios":["Consulta de horários","Diagnóstico de conflitos","Validação integrada","Impressão e relatórios"],
+        "Administração":["Identidade visual","Histórico de versões"],
+    }
     if not edicao_liberada:
-        modulos=["Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios"]
-    if st.session_state.get("modulo_atual") not in modulos:
-        st.session_state["modulo_atual"]=modulos[0]
-    modulo=st.radio("Selecione a etapa:",modulos,key="modulo_atual")
+        permitidos={"Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios"}
+        categorias={c:[m for m in itens if m in permitidos] for c,itens in categorias.items()}
+        categorias={c:itens for c,itens in categorias.items() if itens}
+    anterior=st.session_state.get("modulo_atual")
+    nomes_categorias=list(categorias)
+    categoria_padrao=next((c for c,itens in categorias.items() if anterior in itens),nomes_categorias[0])
+    sufixo="edicao" if edicao_liberada else "consulta"
+    categoria=st.selectbox("Categoria",nomes_categorias,index=nomes_categorias.index(categoria_padrao),key="nav_categoria_"+sufixo)
+    modulos=categorias[categoria]
+    if len(modulos)==1:
+        modulo=modulos[0]
+    else:
+        modulo=st.radio("Funcionalidade",modulos,index=modulos.index(anterior) if anterior in modulos else 0,key="nav_modulo_"+sufixo+"_"+categoria)
+    st.session_state["modulo_atual"]=modulo
+    st.caption(categoria+" / "+modulo)
     st.divider()
-    st.markdown("### 💾 Backup e restauração")
-    st.caption("Backup de segurança: contém também as duas logomarcas.")
-    st.markdown("""<style>
-    .st-key-backup_baixar button {background:#235C70 !important;color:#fff !important;border-color:#235C70 !important;}
-    .st-key-backup_restaurar button:not(:disabled) {background:#B45309 !important;color:#fff !important;border-color:#B45309 !important;}
-    .st-key-backup_gravar button {background:#15803D !important;color:#fff !important;border-color:#15803D !important;}
-    </style>""", unsafe_allow_html=True)
-    if not api_config():
-        st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
-    st.download_button(
-        label="⬇️ Baixar backup (.json)",
-        data=serializar_estado_json().encode("utf-8"),
-        file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
-        mime="application/json",
-        use_container_width=True, key="backup_baixar",disabled=api_config() and st.session_state.get("_papel_workspace")=="leitor"
-    )
-    st.divider()
-    arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json",disabled=not edicao_liberada) if edicao_liberada else None
-    if arq_backup is not None:
-        st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
-        confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
-        if st.button("Confirmar restauração", disabled=not confirmar, use_container_width=True, key="backup_restaurar"):
-            anterior = serializar_estado_json()
-            try:
-                restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
-            except Exception:
-                restaurar_estado_json(anterior)
-                st.error("Arquivo inválido. O estado anterior foi restaurado.")
-            else:
-                ok, msg = salvar_em_disco()
-                if ok:
-                    st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
-                    st.rerun()
-                else:
+    with st.expander("Backup e restauração",expanded=False):
+        st.caption("Backup de segurança: contém também as duas logomarcas.")
+        st.markdown("""<style>
+        .st-key-backup_baixar button {background:#235C70 !important;color:#fff !important;border-color:#235C70 !important;}
+        .st-key-backup_restaurar button:not(:disabled) {background:#B45309 !important;color:#fff !important;border-color:#B45309 !important;}
+        .st-key-backup_gravar button {background:#15803D !important;color:#fff !important;border-color:#15803D !important;}
+        </style>""", unsafe_allow_html=True)
+        if not api_config():
+            st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
+        st.download_button(
+            label="⬇️ Baixar backup (.json)",
+            data=serializar_estado_json().encode("utf-8"),
+            file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+            mime="application/json",
+            use_container_width=True, key="backup_baixar",disabled=api_config() and st.session_state.get("_papel_workspace")=="leitor"
+        )
+        st.divider()
+        arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json",disabled=not edicao_liberada) if edicao_liberada else None
+        if arq_backup is not None:
+            st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
+            confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
+            if st.button("Confirmar restauração", disabled=not confirmar, use_container_width=True, key="backup_restaurar"):
+                anterior = serializar_estado_json()
+                try:
+                    restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
+                except Exception:
                     restaurar_estado_json(anterior)
-                    st.error("Restauração não confirmada no banco. Estado anterior mantido na sessão.")
+                    st.error("Arquivo inválido. O estado anterior foi restaurado.")
+                else:
+                    ok, msg = salvar_em_disco()
+                    if ok:
+                        st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
+                        st.rerun()
+                    else:
+                        restaurar_estado_json(anterior)
+                        st.error("Restauração não confirmada no banco. Estado anterior mantido na sessão.")
     if st.session_state.get("_aviso_backup"):
         st.success(st.session_state.pop("_aviso_backup"))
     if api_config():
@@ -2303,7 +2300,7 @@ with st.sidebar:
             st.warning("Gravação pendente de confirmação.")
     st.divider()
     st.caption("Licença: "+str(st.session_state.get("_licenca_situacao","Ambiente temporário")))
-    st.caption("🕒 **Relógio Único:** 07:20 às 18:40 (Cruzamento exato de intervalos).")
+    # O relógio único continua ativo no motor, sem ocupar espaço no menu.
 
 # ==============================================================================
 # MÓDULO 1: IDENTIDADE VISUAL (WHITE LABEL)
