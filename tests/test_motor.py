@@ -22,7 +22,7 @@ NAMES = {
     "texto_celula", "booleano_celula", "ler_intervalo", "margem_minutos",
     "compromissos_cadastrados", "fixacoes_da_protecao", "conferir_protecao", "turno_intervalo",
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
-    "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos", "comparar_regular_acompanhamento", "custo_proximidade_acompanhamento",
+    "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos", "quadro_vinculos_docentes", "comparar_regular_acompanhamento", "custo_proximidade_acompanhamento",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
     "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos", "data_calendario", "validar_periodo_calendario", "validar_eventos_calendario", "calendario_da_unidade", "resumo_dias_calendario",
 }
@@ -282,6 +282,20 @@ class EngineTests(unittest.TestCase):
         grade,msg=self.f["gerar_grade_ortools"]()
         self.assertIsNone(grade)
         self.assertIn("fixada",msg)
+
+    def test_shared_teacher_report_preserves_identity_and_inactive_links(self):
+        docentes=[{"id":"d1","nome":"Docente renomeado","codigo_interno":"1","ativo":True},
+                  {"id":"d2","nome":"Docente renomeado","codigo_interno":"2","ativo":False}]
+        unidades=[{"id":"u1","nome":"Sede"},{"id":"u2","nome":"Núcleo"}]
+        vinculos=[{"docente_id":"d1","unidade_id":"u1","ativo":True,"nome_legado":"Nome anterior","turno":"Manhã"},
+                  {"docente_id":"d1","unidade_id":"u2","ativo":True,"turno":"Tarde"},
+                  {"docente_id":"d2","unidade_id":"u2","ativo":True,"turno":"Manhã"}]
+        r=self.f["quadro_vinculos_docentes"](docentes,vinculos,unidades)
+        self.assertEqual(len(r),3)
+        self.assertEqual(set(r[r["Código interno"]=="1"].Unidade),{"Sede","Núcleo"})
+        self.assertEqual(r[r.Unidade=="Sede"].iloc[0]["Nome na grade anterior"],"Nome anterior")
+        self.assertFalse(r[r["Código interno"]=="2"].iloc[0]["Vínculo ativo"])
+        self.assertTrue(self.f["quadro_vinculos_docentes"]([],[],[]).empty)
 
     def test_compare_accompaniment_to_regular_schedule(self):
         grade=pd.DataFrame([
