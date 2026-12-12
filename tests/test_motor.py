@@ -16,6 +16,10 @@ NAMES = {
     "chave_horario_grade", "assinatura_aula", "indexar_grade_comparacao",
     "comparar_grades", "gerar_grade_ortools", "diagnosticar_grade", "auditar_solucao",
     "consolidar_distribuicao", "resumir_distribuicao", "substituir_docente_vinculos",
+    "texto_celula", "booleano_celula", "ler_intervalo", "margem_minutos",
+    "compromissos_cadastrados", "fixacoes_da_protecao", "conferir_protecao", "turno_intervalo",
+    "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
+    "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -129,6 +133,43 @@ class EngineTests(unittest.TestCase):
     def test_reject_substitution_by_group_partner(self):
         with self.assertRaises(ValueError):
             self.f["substituir_docente_vinculos"](self.s.matriz_df,self.s.grupos_compartilhados_df,self.s.aulas_fixadas_df,self.s.turmas_df,self.s.professores_df,[0],"P1","P2",90)
+
+    def test_protected_class_exact_preservation(self):
+        grade,_=self.solve()
+        self.s.grade_protegida_df=grade[grade.Turma=="T1"].copy()
+        nova,_=self.solve()
+        self.assertTrue(self.f["conferir_protecao"](nova,self.s.grade_protegida_df))
+        self.assertEqual(len(nova[nova.Turma=="T1"]),10)
+
+    def test_external_commitment_blocks_locked_lesson(self):
+        self.s.compromissos_externos_df=pd.DataFrame([{"Unidade":"Outra","Professor":"P2","Dia":"Terça","Inicio":"07:20","Fim":"08:10","Margem_Antes_Min":0,"Margem_Depois_Min":0,"Atividade":"Aula"}])
+        grade,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(grade)
+        self.assertIn("fixada",msg)
+
+    def test_draft_complement_does_not_block_regular(self):
+        self.s.escolinhas_df=pd.DataFrame([{"Codigo":"ESC1","Modalidade":"Teatro","Unidade":"Outra","Professor":"P2","Dia":"Terça","Inicio":"07:20","Fim":"08:10","Duracao":"50 min","Publico":"6º"}])
+        grade,_=self.solve()
+        self.assertEqual(len(grade),20)
+        self.s.escolinhas_publicadas_df=self.s.escolinhas_df.copy()
+        grade,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(grade)
+        self.assertIn("fixada",msg)
+
+    def test_accompaniment_independent_and_same_audience(self):
+        grade,coord=self.solve()
+        self.s.horarios_segmentos["Fund II Tarde"]=self.f["SLOTS_DEFINICAO"]["Fund II Tarde"][:2]
+        self.s.professores_df.loc[self.s.professores_df.Professor.isin(["P1","P4"]),"Bloqueio_Tarde"]=False
+        ap=pd.DataFrame([{"Publico":"6º Manhã","Series_Atendidas":"6º","Disciplina":d,"Professor":p,"Dia":"Terça","Inicio":"13:20","Fim":"14:10","Turno_Origem":"Manhã","Sala":"AP1","Fixar":False} for d,p in [("MAT","P1"),("POR","P4")]])
+        original=grade.copy(deep=True)
+        proposta,msg=self.f["gerar_acompanhamentos"](ap,grade,coord,self.s.escolinhas_publicadas_df,self.s.compromissos_externos_df,self.s.professores_df.set_index("Professor"),self.s.turmas_df,self.s.disponibilidade_df,["AP1","AP2"],90)
+        self.assertIsNotNone(proposta,msg)
+        self.assertEqual(len(proposta),2)
+        self.assertFalse(proposta.duplicated(["Dia","Inicio"]).any())
+        self.assertTrue((proposta.Inicio>="13:20").all())
+        pd.testing.assert_frame_equal(grade,original)
+        conflitos=self.f["conflitos_integrados"](grade,coord,proposta,self.s.escolinhas_publicadas_df,self.s.compromissos_externos_df,self.s.professores_df.set_index("Professor"),self.s.turmas_df,self.s.disponibilidade_df,90)
+        self.assertTrue(conflitos.empty,conflitos.to_string())
 
     def test_incomplete_matrix_rejected(self):
         self.s.matriz_df.loc[2,"Aulas_Semana"]=7
