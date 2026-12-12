@@ -105,8 +105,8 @@ SCHEMAS = {
     "plantoes_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
     "plantoes_referencia_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
     "plantoes_publicados_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
-    "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Margem_Antes_Min","Margem_Depois_Min"],
-    "escolinhas_publicadas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Margem_Antes_Min","Margem_Depois_Min"],
+    "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Sala_Regular","Margem_Antes_Min","Margem_Depois_Min"],
+    "escolinhas_publicadas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Sala_Regular","Margem_Antes_Min","Margem_Depois_Min"],
     "compromissos_externos_df": ["Unidade","Professor","Dia","Inicio","Fim","Margem_Antes_Min","Margem_Depois_Min","Atividade"],
     "grade_protegida_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
@@ -1058,6 +1058,215 @@ def conferir_protecao(grade,protegida):
     antiga=protegida[cols].astype(str)
     return set(map(tuple,antiga.to_numpy())).issubset(set(map(tuple,atual.to_numpy())))
 
+def turno_intervalo(a,b):
+    for turno in ("Manhã","Tarde"):
+        tempos=[x for seg,cfg in horarios_configurados().items() if seg.endswith(turno) for x in cfg]
+        if tempos and min(time_to_min(x["inicio"]) for x in tempos)<=a<b<=max(time_to_min(x["fim"]) for x in tempos):
+            return turno
+    return ""
+
+def atividade_evento(r,tipo,professores,turmas):
+    p=texto_celula(r.get("Professor"))
+    if not p or p not in professores.index:
+        raise ValueError(tipo+": professor pendente ou não cadastrado ("+p+").")
+    d=texto_celula(r.get("Dia"))
+    if d not in DIAS_SEMANA:
+        raise ValueError(tipo+": dia inválido para "+p)
+    a,b=ler_intervalo(r.get("Inicio"),r.get("Fim"))
+    turno=turno_intervalo(a,b)
+    sala=texto_celula(r.get("Sala"))
+    unidade=texto_celula(r.get("Unidade"))
+    origem=texto_celula(r.get("Turno_Origem"))
+    series={x.strip() for x in texto_celula(r.get("Series_Atendidas")).split(",") if x.strip()}
+    if tipo=="Acompanhamento":
+        if origem not in ("Manhã","Tarde") or turno not in ("Manhã","Tarde") or origem==turno:
+            raise ValueError("Acompanhamento deve ocorrer no contraturno: "+p)
+        if b-a!=50:
+            raise ValueError("Acompanhamento deve ter 50 minutos: "+p)
+        if not series or not series.issubset(set(turmas.loc[turmas["Turno"]==origem,"Serie"])):
+            raise ValueError("Séries ou turno de origem incompatíveis no acompanhamento de "+p)
+        if not sala:
+            raise ValueError("Informe a sala do acompanhamento de "+p)
+        unidade="Grade regular"
+    elif tipo=="Escolinha":
+        if not unidade or not texto_celula(r.get("Codigo")) or not texto_celula(r.get("Modalidade")):
+            raise ValueError("Escolinha exige código, modalidade e unidade.")
+        duracao=texto_celula(r.get("Duracao"))
+        if duracao in ("50 min","1h40") and b-a!=(50 if duracao=="50 min" else 100):
+            raise ValueError("Duração incompatível na escolinha "+texto_celula(r.get("Codigo")))
+    elif tipo=="Outra unidade" and not unidade:
+        raise ValueError("Informe a unidade do compromisso externo.")
+    elif tipo=="Coordenação":
+        unidade="Grade regular"
+    if tipo!="Outra unidade" and turno and booleano_celula(professores.loc[p,"Bloqueio_Manha" if turno=="Manhã" else "Bloqueio_Tarde"]):
+        raise ValueError(tipo+": professor bloqueado no turno ("+p+").")
+    antes=margem_minutos(r.get("Margem_Antes_Min"))
+    depois=margem_minutos(r.get("Margem_Depois_Min"))
+    sala_chave=("Grade regular",sala) if sala and (tipo=="Acompanhamento" or booleano_celula(r.get("Sala_Regular"))) else ((unidade,sala) if sala else None)
+    return {"tipo":tipo,"professores":{p},"dia":d,"a":a,"b":b,"turno":turno,"unidade":unidade,"sala":sala_chave,"publico":{(origem,x) for x in series} if tipo=="Acompanhamento" else set(),"antes":antes,"depois":depois,"rotulo":texto_celula(r.get("Codigo")) or texto_celula(r.get("Disciplina")) or texto_celula(r.get("Atividade")) or tipo}
+
+def eventos_regulares(grade):
+    saida=[]
+    for r in grade.to_dict("records"):
+        a,b=ler_intervalo(*str(r["Horario"]).split(" - ",1))
+        saida.append({"tipo":"Regular","professores":set(nomes_docentes(r["Professor"])),"dia":r["Dia"],"a":a,"b":b,"turno":r["Turno"],"unidade":"Grade regular","sala":("Grade regular",str(r["Sala"])),"publico":set(),"antes":0,"depois":0,"rotulo":str(r["Turma"])+" "+str(r["Disciplina"])})
+    return saida
+
+def eventos_compartilhados_integracao(grade,coord,ap,esc,externos,professores,turmas):
+    eventos=eventos_regulares(grade)
+    erros=[]
+    for tipo,df in (("Coordenação",coord),("Acompanhamento",ap),("Escolinha",esc),("Outra unidade",externos)):
+        for j,r in enumerate(df.to_dict("records"),1):
+            for dia in [d.strip() for d in texto_celula(r.get("Dia")).split(",")]:
+                try:
+                    eventos.append(atividade_evento(dict(r,Dia=dia),tipo,professores,turmas))
+                except (ValueError,TypeError,KeyError) as e:
+                    erros.append({"Modulo A":tipo,"Modulo B":"","Dia":dia,"Recurso":"Cadastro","Evento A":str(j),"Evento B":"","Problema":str(e)})
+    return eventos,erros
+
+def conflito_eventos(e,f,intervalo):
+    if e["dia"]!=f["dia"]:
+        return []
+    conflitos=[]
+    sobrepoe=intervals_overlap(e["a"],e["b"],f["a"],f["b"])
+    comuns=e["professores"] & f["professores"]
+    if comuns:
+        if sobrepoe:
+            conflitos.append(("Docente: "+", ".join(sorted(comuns)),"Sobreposição de atividades"))
+        else:
+            primeiro,segundo=(e,f) if e["a"]<=f["a"] else (f,e)
+            lacuna=segundo["a"]-primeiro["b"]
+            if primeiro["turno"]=="Manhã" and segundo["turno"]=="Tarde" and lacuna<intervalo:
+                conflitos.append(("Docente: "+", ".join(sorted(comuns)),"Intervalo entre turnos insuficiente"))
+            if primeiro["unidade"]!=segundo["unidade"] and lacuna<max(primeiro["depois"],segundo["antes"]):
+                conflitos.append(("Docente: "+", ".join(sorted(comuns)),"Margem de deslocamento insuficiente"))
+    if sobrepoe and e["sala"] is not None and e["sala"]==f["sala"]:
+        conflitos.append(("Sala: "+str(e["sala"][1]),"Sobreposição de sala"))
+    publicos=e["publico"] & f["publico"]
+    if sobrepoe and publicos:
+        conflitos.append(("Público: "+", ".join(x+" "+t for t,x in sorted(publicos)),"Atendimentos simultâneos para a mesma série e turno de origem"))
+    return conflitos
+
+def conflitos_integrados(grade,coord,ap,esc,externos,professores,turmas,bloqueios,intervalo):
+    eventos,erros=eventos_compartilhados_integracao(grade,coord,ap,esc,externos,professores,turmas)
+    for e in eventos:
+        if e["tipo"]=="Regular":
+            continue
+        for r in bloqueios.to_dict("records"):
+            if r["Professor"] in e["professores"] and r["Dia"]==e["dia"]:
+                try:
+                    a,b=ler_intervalo(r["Inicio"],r["Fim"])
+                    if intervals_overlap(a,b,e["a"],e["b"]):
+                        erros.append({"Modulo A":e["tipo"],"Modulo B":"Disponibilidade","Dia":e["dia"],"Recurso":r["Professor"],"Evento A":e["rotulo"],"Evento B":"","Problema":"Bloqueio individual"})
+                except ValueError as exc:
+                    erros.append({"Modulo A":e["tipo"],"Modulo B":"Disponibilidade","Dia":e["dia"],"Recurso":r["Professor"],"Evento A":e["rotulo"],"Evento B":"","Problema":str(exc)})
+    por_dia={}
+    for e in eventos:
+        por_dia.setdefault(e["dia"],[]).append(e)
+    for dia,lista in por_dia.items():
+        for i,e in enumerate(lista):
+            for f in lista[i+1:]:
+                if e["tipo"]==f["tipo"]=="Regular":
+                    continue
+                for recurso,problema in conflito_eventos(e,f,intervalo):
+                    erros.append({"Modulo A":e["tipo"],"Modulo B":f["tipo"],"Dia":dia,"Recurso":recurso,"Evento A":e["rotulo"],"Evento B":f["rotulo"],"Problema":problema})
+    return pd.DataFrame(erros,columns=["Modulo A","Modulo B","Dia","Recurso","Evento A","Evento B","Problema"]).drop_duplicates().reset_index(drop=True)
+
+def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloqueios,salas,intervalo):
+    if df.empty:
+        return None,"Cadastre os acompanhamentos."
+    salas=sorted({texto_celula(x) for x in salas if texto_celula(x)})
+    if not salas:
+        return None,"Informe pelo menos uma sala autorizada."
+    fixos,erros=eventos_compartilhados_integracao(grade,coord,df.iloc[:0],esc,externos,professores,turmas)
+    if erros:
+        return None,"Revise os compromissos aprovados: "+erros[0]["Problema"]
+    tempos={}
+    for turno in ("Manhã","Tarde"):
+        seg=next((x for x in horarios_configurados() if x=="Fund II "+turno),None)
+        if not seg:
+            seg=next((x for x in horarios_configurados() if x.endswith(turno)),None)
+        tempos[turno]=horarios_configurados().get(seg,[])
+    modelo=cp_model.CpModel()
+    opcoes=[]
+    recursos={}
+    custo=[]
+    bloqueios_lista=bloqueios.to_dict("records")
+    def eh_bloqueado(e):
+        for r in bloqueios_lista:
+            if r["Professor"] in e["professores"] and r["Dia"]==e["dia"]:
+                a,b=ler_intervalo(r["Inicio"],r["Fim"])
+                if intervals_overlap(a,b,e["a"],e["b"]):
+                    return True
+        return False
+    for i,r in enumerate(df.to_dict("records")):
+        origem=texto_celula(r.get("Turno_Origem"))
+        if origem not in ("Manhã","Tarde"):
+            return None,"Informe o turno de origem dos alunos na linha "+str(i+1)+"."
+        turno="Tarde" if origem=="Manhã" else "Manhã"
+        p=texto_celula(r.get("Professor"))
+        if not p or p not in professores.index:
+            return None,"Professor pendente no acompanhamento da linha "+str(i+1)+"."
+        if booleano_celula(r.get("Fixar")):
+            if texto_celula(r.get("Sala")) not in salas:
+                return None,"A sala de um atendimento fixado não está autorizada."
+            candidatos=[dict(r)]
+        else:
+            candidatos=[]
+            for d in DIAS_SEMANA:
+                for h in tempos[turno]:
+                    if turno=="Tarde" and d in ("Segunda","Sexta") and h["aula"]=="6ª Aula" and st.session_state.regras.get("bloquear_extensao",False):
+                        continue
+                    if time_to_min(h["fim"])-time_to_min(h["inicio"])!=50:
+                        continue
+                    for sala in salas:
+                        candidatos.append(dict(r,Dia=d,Inicio=h["inicio"],Fim=h["fim"],Sala=sala))
+        vs=[]
+        ultimo_erro=""
+        for k,c in enumerate(candidatos):
+            try:
+                e=atividade_evento(c,"Acompanhamento",professores,turmas)
+                if eh_bloqueado(e) or any(conflito_eventos(e,f,intervalo) for f in fixos):
+                    continue
+            except (ValueError,TypeError,KeyError) as exc:
+                ultimo_erro=str(exc)
+                continue
+            v=modelo.NewBoolVar(f"ap_{i}_{k}")
+            vs.append(v)
+            opcoes.append((v,c))
+            inicio=DIAS_SEMANA.index(e["dia"])*1440+e["a"]
+            iv=modelo.NewOptionalIntervalVar(inicio,50,inicio+50,v,f"ap_i_{i}_{k}")
+            for chave in [("prof",x) for x in e["professores"]]+[("sala",e["sala"])]+[("publico",x) for x in e["publico"]]:
+                recursos.setdefault(chave,[]).append(iv)
+            e["var"]=v
+            custo.append((40*int(c["Dia"]!=r.get("Dia"))+20*int(c["Inicio"]!=r.get("Inicio"))+5*int(c["Sala"]!=r.get("Sala")))*v)
+            if not any(f["dia"]==e["dia"] and bool(e["professores"] & f["professores"]) for f in fixos):
+                custo.append(10*v)
+            recursos.setdefault(("candidatos_prof",p),[]).append(e)
+        if not vs:
+            return None,f"Sem horário viável para {p}, {r.get('Disciplina','')}, {r.get('Series_Atendidas','')}. "+ultimo_erro
+        modelo.Add(sum(vs)==1)
+    for chave,lista in recursos.items():
+        if chave[0]=="candidatos_prof":
+            for i,e in enumerate(lista):
+                for f in lista[i+1:]:
+                    if e["dia"]==f["dia"] and e["turno"]!=f["turno"] and any("Intervalo" in motivo for _,motivo in conflito_eventos(e,f,intervalo)):
+                        modelo.Add(e["var"]+f["var"]<=1)
+        elif len(lista)>1:
+            modelo.AddNoOverlap(lista)
+    modelo.Minimize(sum(custo))
+    solver=cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds=30.0
+    status=solver.Solve(modelo)
+    if status not in (cp_model.OPTIMAL,cp_model.FEASIBLE):
+        return None,"Nenhuma proposta encontrada no limite de cálculo." if status==cp_model.UNKNOWN else "Não existe combinação compatível com as restrições informadas."
+    saida=pd.DataFrame([r for v,r in opcoes if solver.Value(v)],columns=df.columns)
+    auditoria=conflitos_integrados(grade,coord,saida,esc,externos,professores,turmas,bloqueios,intervalo)
+    rel=auditoria[(auditoria["Modulo A"]=="Acompanhamento")|(auditoria["Modulo B"]=="Acompanhamento")]
+    if len(saida)!=len(df) or not rel.empty:
+        return None,"Auditoria rejeitou a proposta de acompanhamento."
+    return saida,"Proposta viável, sem alteração da grade regular."
+
 def gerar_grade_ortools(referencia=None):
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
@@ -1130,8 +1339,10 @@ def gerar_grade_ortools(referencia=None):
                 if (d,a,b) not in compromissos_prof[p]:
                     compromissos_prof[p].append((d,a,b))
             # Sala física dos acompanhamentos aprovados, da mesma unidade da grade regular.
-            if fonte=="Acompanhamento":
+            if fonte in ("Acompanhamento","Escolinha"):
                 for _,r in df_fixo.iterrows():
+                    if fonte=="Escolinha" and not booleano_celula(r.get("Sala_Regular")):
+                        continue
                     sala=texto_celula(r.get("Sala"))
                     if sala:
                         a,b=ler_intervalo(r["Inicio"],r["Fim"])
@@ -1139,6 +1350,7 @@ def gerar_grade_ortools(referencia=None):
                             salas_fixadas.setdefault((sala,d.strip()),[]).append((a,b))
     except (ValueError,TypeError,KeyError) as e:
         return None,str(e)
+    turnos_compromissos = {p:[(d,turno_intervalo(a,b),a,b) for d,a,b in lista if turno_intervalo(a,b)] for p,lista in compromissos_prof.items()}
     dias_atividades = {p:{d for d,a,b in lista} for p,lista in compromissos_prof.items()}
 
     # Bloqueios individuais e coordenação semanal cadastrada.
@@ -1224,7 +1436,7 @@ def gerar_grade_ortools(referencia=None):
                 continue
             if any(intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],a,b) for a,b in salas_fixadas.get((str(slot["Sala"]),slot["Dia"]),[])):
                 continue
-            if any(conflito_coordenacao(slot,d,t,a,b,intervalo) for p in profs for d,t,a,b in coord_fixa[p]):
+            if any(conflito_coordenacao(slot,d,t,a,b,intervalo) for p in profs for d,t,a,b in coord_fixa[p]+turnos_compromissos[p]):
                 continue
 
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
@@ -1316,7 +1528,7 @@ def gerar_grade_ortools(referencia=None):
         por_dia = {dia:[] for dia in DIAS_SEMANA}
         for dia,turno,ini,fim in candidatos:
             cs = {"Dia":dia,"Turno":turno,"Min_Ini":ini,"Min_Fim":fim}
-            if any(conflito_coordenacao(cs,d,t,a,b,intervalo) for d,t,a,b in coord_fixa[p]):
+            if any(conflito_coordenacao(cs,d,t,a,b,intervalo) for d,t,a,b in coord_fixa[p]+turnos_compromissos[p]):
                 continue
             v = model.NewBoolVar("coord")
             for sl,w in regulares:
@@ -1420,6 +1632,10 @@ def gerar_grade_ortools(referencia=None):
     erros = auditar_solucao(grade_final,coord_final,matriz_df,turmas_df,profs_df,st.session_state.grupos_compartilhados_df,fixas_efetivas,coord_fixa,compromissos_prof,intervalo,exigido)
     if not conferir_protecao(grade_final,protegida):
         erros.append("A grade protegida sofreu alteração.")
+    integracao=conflitos_integrados(grade_final,pd.concat([st.session_state.coordenacao_df,coord_final],ignore_index=True),plantoes_df,escolinhas_df,st.session_state.compromissos_externos_df,profs_df,turmas_df,st.session_state.disponibilidade_df,intervalo)
+    rel=integracao[integracao["Modulo A"].isin(["Regular","Coordenação"]) | integracao["Modulo B"].isin(["Regular","Coordenação"])]
+    if not rel.empty:
+        erros.extend(rel["Problema"].tolist())
     if erros:
         return None,"Auditoria pós-cálculo rejeitou a proposta: "+"; ".join(erros[:10])
     st.session_state["_coord_resultado_temporario"] = coord_final
