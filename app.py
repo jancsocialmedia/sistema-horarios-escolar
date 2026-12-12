@@ -108,6 +108,7 @@ SCHEMAS = {
     "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
+    "coordenacao_gerada_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "grade_historica_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "grupos_compartilhados_df": ["Grupo","Turmas","Disciplina","Professor","Aulas_Semana","Horarios_Referencia","Fixar_Referencia"],
@@ -188,6 +189,7 @@ def serializar_estado_json():
         "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
         "preferencias_df": st.session_state.preferencias_df.to_dict(orient="records"),
         "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
+        "coordenacao_gerada_df": st.session_state.coordenacao_gerada_df.to_dict(orient="records"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
@@ -200,8 +202,9 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
-    if "grupos_compartilhados_df" not in data:
-        st.session_state.grupos_compartilhados_df = pd.DataFrame(columns=SCHEMAS["grupos_compartilhados_df"])
+    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df"):
+        if opcional not in data:
+            st.session_state[opcional] = pd.DataFrame(columns=SCHEMAS[opcional])
     for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
             st.session_state[key] = pd.DataFrame(data[key]).reindex(columns=list(dict.fromkeys(SCHEMAS[key] + list(pd.DataFrame(data[key]).columns)))) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
@@ -682,6 +685,40 @@ def validar_grupos_compartilhados(matriz, grupos, slots_por_turma):
         raise ValueError("Cadastre todos os vínculos com múltiplos docentes em Aulas compartilhadas.")
     return por_linha,configuracoes
 
+def janelas_coordenacao(config,duracao,compromissos,professor):
+    """Candidatos dentro dos turnos, nas fronteiras de aulas e compromissos."""
+    if duracao<=0:
+        return []
+    saida = set()
+    for turno in ("Manhã","Tarde"):
+        if bool(professor["Bloqueio_Manha" if turno=="Manhã" else "Bloqueio_Tarde"]):
+            continue
+        tempos = [a for seg,aulas in config.items() if seg.endswith(turno) for a in aulas]
+        if not tempos:
+            continue
+        limites = {time_to_min(a[k]) for a in tempos for k in ("inicio","fim")}
+        primeiro,ultimo = min(limites),max(limites)
+        for dia in DIAS_SEMANA:
+            fixos = [(a,b) for d,a,b in compromissos if d==dia]
+            fronteiras = limites | {t for a,b in fixos for t in (a,b)}
+            inicios = fronteiras | {t-duracao for t in fronteiras}
+            for ini in sorted(inicios):
+                fim = ini+duracao
+                if primeiro<=ini<fim<=ultimo and not any(intervals_overlap(ini,fim,a,b) for a,b in fixos):
+                    saida.add((dia,turno,ini,fim))
+    return sorted(saida,key=lambda x:(DIAS_SEMANA.index(x[0]),x[2],x[3],x[1]))
+
+def conflito_coordenacao(slot,dia,turno,ini,fim,intervalo):
+    if slot["Dia"]!=dia:
+        return False
+    if intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],ini,fim):
+        return True
+    if slot["Turno"]==turno:
+        return False
+    if turno=="Manhã":
+        return slot["Min_Ini"]-fim<intervalo
+    return ini-slot["Min_Fim"]<intervalo
+
 def gerar_grade_ortools():
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
@@ -735,17 +772,32 @@ def gerar_grade_ortools():
     except ValueError as e:
         return None,str(e)
     compromissos_prof = {p: [] for p in profs_df.index}
-    for _, r in plantoes_df.iterrows():
-        p = r["Professor"]
-        if p in compromissos_prof:
-            compromissos_prof[p].append((r["Dia"], time_to_min(r["Inicio"]), time_to_min(r["Fim"])))
-    for _, r in escolinhas_df.iterrows():
-        p = r["Professor"]
-        if p in compromissos_prof:
-            compromissos_prof[p].append((r["Dia"], time_to_min(r["Inicio"]), time_to_min(r["Fim"])))
+    pendencias_atividades = 0
+    for fonte,df_fixo in (("Acompanhamento",plantoes_df),("Escolinha",escolinhas_df)):
+        for _,r in df_fixo.iterrows():
+            p = str(r.get("Professor","")).strip() if pd.notna(r.get("Professor")) else ""
+            if not p:
+                pendencias_atividades += 1
+                continue
+            if p not in compromissos_prof:
+                return None,f"{fonte}: professor não cadastrado ({p})."
+            try:
+                ini,fim = time_to_min(str(r["Inicio"])),time_to_min(str(r["Fim"]))
+                dias = [d.strip() for d in str(r["Dia"]).split(",")]
+                if not 0<=ini<fim<=1440 or not dias or any(d not in DIAS_SEMANA for d in dias):
+                    raise ValueError()
+            except (ValueError,TypeError,KeyError):
+                return None,f"{fonte}: horário inválido para {p}."
+            for dia in set(dias):
+                evento = (dia,ini,fim)
+                if evento not in compromissos_prof[p]:
+                    compromissos_prof[p].append(evento)
+    dias_atividades = {p:{d for d,a,b in lista} for p,lista in compromissos_prof.items()}
 
     # Bloqueios individuais e coordenação semanal cadastrada.
     coord_min = {p: 0 for p in profs_df.index}
+    coord_fixa = {p: [] for p in profs_df.index}
+    limites_turnos = {turno:(min(v),max(v)) for turno in ("Manhã","Tarde") for v in [[time_to_min(a[k]) for seg,aa in horarios_configurados().items() if seg.endswith(turno) for a in aa for k in ("inicio","fim")]] if v}
     for chave in ("disponibilidade_df", "coordenacao_df"):
         for _, linha in st.session_state[chave].iterrows():
             p, dia = linha["Professor"], linha["Dia"]
@@ -758,12 +810,15 @@ def gerar_grade_ortools():
             if chave == "coordenacao_df":
                 if any(d == dia and intervals_overlap(ini, fim, a, b) for d,a,b in compromissos_prof[p]):
                     return None, f"Coordenação em conflito: {p}, {dia}."
+                turnos_validos = [t for t,(a,b) in limites_turnos.items() if a<=ini<fim<=b and not bool(profs_df.loc[p,"Bloqueio_Manha" if t=="Manhã" else "Bloqueio_Tarde"])]
+                if len(turnos_validos)!=1:
+                    return None,f"Coordenação fixa fora de turno disponível: {p}, {dia}."
+                coord_fixa[p].append((dia,turnos_validos[0],ini,fim))
                 coord_min[p] = max(coord_min[p],fim - ini)
             compromissos_prof[p].append((dia, ini, fim))
     exigido = int(st.session_state.regras["coordenacao_min"])
-    faltam = [p for p in docentes_matriz if coord_min[p] < exigido]
-    if faltam:
-        return None, "Coordenação semanal insuficiente: " + ", ".join(sorted(faltam))
+    faltam = sorted(p for p in docentes_matriz if coord_min[p] < exigido)
+    intervalo = int(st.session_state.regras["intervalo_min"])
     x = {}
     carga_disciplina = matriz_df.assign(_carga=cargas).groupby(["Turma","Disciplina"])["_carga"].sum().to_dict()
     carga_professor = {p:0 for p in docentes_matriz}
@@ -819,6 +874,8 @@ def gerar_grade_ortools():
             if any(bool(profs_df.loc[p,"Bloqueio_Manha" if slot["Turno"]=="Manhã" else "Bloqueio_Tarde"]) for p in profs):
                 continue
             if any(c_dia==slot["Dia"] and intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],c_ini,c_fim) for p in profs for c_dia,c_ini,c_fim in compromissos_prof[p]):
+                continue
+            if any(conflito_coordenacao(slot,d,t,a,b,intervalo) for p in profs for d,t,a,b in coord_fixa[p]):
                 continue
 
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
@@ -889,6 +946,43 @@ def gerar_grade_ortools():
                 if vars_dia:
                     model.Add(sum(vars_dia) <= max_dia)
 
+    # A coordenação é planejada junto às aulas. Horários manuais suficientes
+    # são mantidos; um bloco parcial não substitui os minutos consecutivos.
+    escolhas_coord = []
+    objetivo_dias_coord = []
+    for p in faltam:
+        candidatos = janelas_coordenacao(horarios_configurados(),exigido,compromissos_prof[p],profs_df.loc[p])
+        if not candidatos:
+            return None,f"Não há janela de {exigido} minutos para coordenação de {p}."
+        regulares = list(alocacoes_por_prof[p])
+        por_dia = {dia:[] for dia in DIAS_SEMANA}
+        for dia,turno,ini,fim in candidatos:
+            cs = {"Dia":dia,"Turno":turno,"Min_Ini":ini,"Min_Fim":fim}
+            if any(conflito_coordenacao(cs,d,t,a,b,intervalo) for d,t,a,b in coord_fixa[p]):
+                continue
+            v = model.NewBoolVar("coord")
+            for sl,w in regulares:
+                if conflito_coordenacao(sl,dia,turno,ini,fim,intervalo):
+                    model.Add(v+w<=1)
+            por_dia[dia].append(v)
+            escolhas_coord.append((p,dia,ini,fim,v))
+            alocacoes_por_prof[p].append((cs,v))
+        vars_p = [v for vv in por_dia.values() for v in vv]
+        if not vars_p:
+            return None,f"Coordenação incompatível com os horários fixos de {p}."
+        model.Add(sum(vars_p)==1)
+        for dia,vs in por_dia.items():
+            if not vs or dia in dias_atividades[p] or any(d==dia for d,t,a,b in coord_fixa[p]):
+                continue
+            aulas_dia = [v for sl,v in regulares if sl["Dia"]==dia]
+            if aulas_dia:
+                ativo = model.NewBoolVar("aulas_dia_coord")
+                model.AddMaxEquality(ativo,aulas_dia)
+                extra = model.NewBoolVar("dia_extra_coord")
+                model.Add(extra>=sum(vs)-ativo)
+                objetivo_dias_coord.append(extra)
+            else:
+                objetivo_dias_coord.extend(vs)
     for lista in por_disciplina_dia.values():
         model.Add(sum(lista) <= 2)
     # Minimiza tempo ocioso entre aulas regulares do mesmo turno.
@@ -921,7 +1015,7 @@ def gerar_grade_ortools():
                     model.Add(janela == ultimo-primeiro-sum((sl["Min_Fim"]-sl["Min_Ini"])*v for sl,v in pares)).OnlyEnforceIf(ativo)
                     model.Add(janela == 0).OnlyEnforceIf(ativo.Not())
                     objetivo_janelas.append(janela)
-    model.Minimize(50*sum(objetivo_calendario) + 50*sum(objetivo_preferencias) + peso_janela*sum(objetivo_janelas))
+    model.Minimize(50*sum(objetivo_calendario) + 50*sum(objetivo_preferencias) + peso_janela*sum(objetivo_janelas) + 100*sum(objetivo_dias_coord))
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 15.0
     status = solver.Solve(model)
@@ -949,7 +1043,11 @@ def gerar_grade_ortools():
             })
 
     qualidade = "Otimização concluída." if status == cp_model.OPTIMAL else "Solução viável; melhoria adicional pode ser possível."
-    return pd.DataFrame(resultado), "Grade gerada respeitando as restrições modeladas. " + qualidade
+    formato_h = lambda m:f"{m//60:02d}:{m%60:02d}"
+    coord_resultado = [{"Professor":p,"Dia":d,"Inicio":formato_h(a),"Fim":formato_h(b)} for p,d,a,b,v in escolhas_coord if solver.Value(v)]
+    st.session_state["_coord_resultado_temporario"] = pd.DataFrame(coord_resultado,columns=SCHEMAS["coordenacao_gerada_df"])
+    aviso = f" Atenção: {pendencias_atividades} atividade(s) sem professor definido não puderam ser cruzadas." if pendencias_atividades else ""
+    return pd.DataFrame(resultado), "Grade gerada respeitando as restrições modeladas. " + qualidade + aviso
 
 # ==============================================================================
 # 4. GERADOR DE PDF A4 DUPLO PARA PORTAS DAS SALAS (MANHÃ + TARDE)
@@ -1492,15 +1590,24 @@ elif modulo == "Regras e disponibilidade":
     st.caption("Informe os períodos indisponíveis e os horários de coordenação. O motor respeita esses compromissos; a distribuição automática da coordenação ainda não está disponível.")
     for chave, titulo in [("disponibilidade_df","Bloqueios individuais"),("coordenacao_df","Coordenação semanal")]:
         st.markdown("#### " + titulo)
+        if chave=="coordenacao_df":
+            st.caption("Horários fixos são opcionais. O motor calcula automaticamente os blocos restantes ao gerar a grade.")
         editado = st.data_editor(st.session_state[chave], num_rows="dynamic", key=chave+"_editor",
             column_config={"Professor":st.column_config.SelectboxColumn(options=st.session_state.professores_df["Professor"].tolist()), "Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA)})
         if st.button("Salvar " + titulo, key=chave+"_save"):
             st.session_state[chave] = editado
             st.success("Salvo na sessão.")
+    st.markdown("#### Coordenação calculada na última geração")
+    if st.session_state.coordenacao_gerada_df.empty:
+        st.info("Nenhum horário automático calculado ainda.")
+    else:
+        st.dataframe(st.session_state.coordenacao_gerada_df,hide_index=True,use_container_width=True)
+        st.caption("Resultado da última geração; mudanças posteriores nos cadastros exigem novo cálculo.")
+        st.download_button("Baixar coordenação calculada",gerar_excel_bytes({"Fixada":st.session_state.coordenacao_df,"Automatica":st.session_state.coordenacao_gerada_df}),file_name="coordenacao_semanal.xlsx")
 
 elif modulo == "Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
-    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df")}
+    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df","coordenacao_gerada_df")}
     modelo = io.BytesIO()
     with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
         for k,v in chaves.items():
@@ -1684,8 +1791,10 @@ elif modulo == "Geração da grade regular":
 
     if st.button("🚀 Gerar Grade Horária Oficial Agora", type="primary", disabled=not confirmar_calculo):
         with st.spinner("Calculando combinações sem choque no Relógio Único (07:20 - 18:40)..."):
+            st.session_state.pop("_coord_resultado_temporario",None)
             df_res, msg = gerar_grade_ortools()
             if df_res is not None:
+                st.session_state.coordenacao_gerada_df = st.session_state.pop("_coord_resultado_temporario")
                 st.session_state.grade_gerada_df = df_res
                 st.session_state.ultima_geracao = datetime.now().strftime("%d/%m/%Y às %H:%M:%S")
                 _, msg_s = salvar_em_disco()
@@ -1707,7 +1816,9 @@ elif modulo == "Geração da grade regular":
                 data=gerar_excel_bytes({
                     "Grade_Filtrada": df_view,
                     "Grade_Completa": st.session_state.grade_gerada_df,
-                    "Matriz_Curricular": st.session_state.matriz_df
+                    "Matriz_Curricular": st.session_state.matriz_df,
+                    "Coordenacao_Fixada": st.session_state.coordenacao_df,
+                    "Coordenacao_Automatica": st.session_state.coordenacao_gerada_df
                 }),
                 file_name=f"Grade_Regular_{datetime.now().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -1884,7 +1995,7 @@ elif modulo == "Consulta de horários":
                 except Exception:
                     st.warning("Uma linha da grade possui horário inválido e não foi exibida.")
             if not historica and tipo == "Professor" and st.checkbox("Incluir acompanhamentos, escolinhas e coordenação cadastrados", value=True):
-                for chave, rotulo, campo in [("plantoes_df","Acompanhamento","Disciplina"),("escolinhas_df","Escolinha","Modalidade"),("coordenacao_df","Coordenação",None)]:
+                for chave, rotulo, campo in [("plantoes_df","Acompanhamento","Disciplina"),("escolinhas_df","Escolinha","Modalidade"),("coordenacao_df","Coordenação fixa",None),("coordenacao_gerada_df","Coordenação calculada",None)]:
                     for _, linha in st.session_state[chave].iterrows():
                         if str(linha.get("Professor","")).strip() != escolhido:
                             continue
@@ -1968,7 +2079,7 @@ elif modulo == "Histórico de versões":
                         pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
                         if pendente:
                             st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
-                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k!="grupos_compartilhados_df") and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
                         if not completa:
                             st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
                         confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
