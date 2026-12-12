@@ -955,6 +955,7 @@ with st.sidebar:
             "Identidade visual",
             "Calendário acadêmico",
             "Importação de cadastros",
+            "Análise da grade histórica",
             "Turmas e salas físicas",
             "Professores e carga horária",
             "Regras e disponibilidade",
@@ -1369,6 +1370,52 @@ elif modulo == "Importação de cadastros":
                     st.success("Importação concluída nesta sessão. Gere um backup.")
         except Exception as e:
             st.error(f"Não foi possível importar: {e}")
+
+elif modulo == "Análise da grade histórica":
+    st.title("Análise da grade histórica")
+    st.caption("Extração automática dos horários reais importados. Esta área é somente de consulta e não modifica a matriz do período atual.")
+    hist = st.session_state.grade_historica_df.copy()
+    if hist.empty:
+        st.info("Importe a grade histórica em Consulta de horários.")
+    else:
+        matriz = hist.groupby(["Turma","Disciplina","Professor"],dropna=False).size().reset_index(name="Aulas_Semana")
+        turma_total = hist.groupby(["Turma","Turno","Sala"],dropna=False).size().reset_index(name="Aulas_Semana")
+        docente = hist.copy()
+        docente["Professor"] = docente["Professor"].fillna("").astype(str).str.split("/")
+        docente = docente.explode("Professor")
+        docente["Professor"] = docente["Professor"].str.strip()
+        docente = docente[docente["Professor"]!=""].copy()
+        docente["Minutos"] = docente["Horario"].map(lambda h: time_to_min(str(h).split(" - ")[1])-time_to_min(str(h).split(" - ")[0]) if " - " in str(h) else 0)
+        encontros = docente.drop_duplicates(["Professor","Dia","Horario"])
+        carga = encontros.groupby("Professor").agg(Tempos_Semanais=("Horario","size"),Minutos_Semanais=("Minutos","sum")).reset_index()
+        carga["Horas_Relogio"] = (carga["Minutos_Semanais"]/60).round(2)
+        cad = set(st.session_state.professores_df["Professor"].dropna().astype(str).str.strip())
+        carga["Cadastro"] = carga["Professor"].map(lambda n:"Correspondência exata" if n in cad else "Conferir identificação")
+        compartilhadas = hist[hist["Professor"].fillna("").astype(str).str.contains("/",regex=False)].copy()
+        c = st.columns(4)
+        c[0].metric("Aulas registradas",len(hist))
+        c[1].metric("Vínculos curriculares",len(matriz))
+        c[2].metric("Turmas",hist["Turma"].nunique())
+        c[3].metric("Docentes identificados",len(carga))
+        abas = st.tabs(["Matriz curricular","Carga docente","Turmas e salas","Aulas compartilhadas","Conferência de cadastros"])
+        with abas[0]:
+            st.caption("Quantidade semanal observada no horário importado, não uma proposta curricular para outro período.")
+            filtro = st.multiselect("Filtrar turmas", sorted(matriz["Turma"].astype(str).unique()),key="analise_hist_turmas")
+            st.dataframe(matriz[matriz["Turma"].isin(filtro)] if filtro else matriz,hide_index=True,use_container_width=True)
+        with abas[1]:
+            st.caption("Conta um encontro por professor, dia e intervalo idêntico, inclusive em aulas de turmas compartilhadas. Sobreposições parciais exigem conferência.")
+            st.dataframe(carga,hide_index=True,use_container_width=True)
+        with abas[2]:
+            st.dataframe(turma_total,hide_index=True,use_container_width=True)
+        with abas[3]:
+            st.caption("Registros com mais de um nome de professor. Agrupamentos precisam ser confirmados antes de gerar nova grade.")
+            st.dataframe(compartilhadas,hide_index=True,use_container_width=True)
+        with abas[4]:
+            diverg = carga[carga["Cadastro"]=="Conferir identificação"]
+            st.metric("Nomes sem correspondência exata",len(diverg))
+            st.dataframe(diverg[["Professor","Cadastro"]],hide_index=True,use_container_width=True)
+            st.caption("Não são criados cadastros automaticamente. Compare abreviações, grafias e alterações do corpo docente.")
+        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 elif modulo == "Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
