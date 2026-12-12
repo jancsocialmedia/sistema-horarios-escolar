@@ -1,5 +1,7 @@
 """Regression tests for the real app.py solver, without loading UI or school data."""
 import ast
+import json
+import hashlib
 import pathlib
 import re
 import types
@@ -20,6 +22,7 @@ NAMES = {
     "compromissos_cadastrados", "fixacoes_da_protecao", "conferir_protecao", "turno_intervalo",
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
+    "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -37,7 +40,7 @@ def load_engine():
         or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in CONSTANTS for t in n.targets))
     ]
     st = types.SimpleNamespace(session_state=State())
-    ns = {"pd":pd, "cp_model":cp_model, "st":st, "re":re}
+    ns = {"pd":pd, "cp_model":cp_model, "st":st, "re":re, "json":json, "hashlib":hashlib}
     exec(compile(ast.Module(body=body,type_ignores=[]),"app_engine","exec"),ns)
     assert NAMES <= ns.keys()
     return ns,st.session_state
@@ -170,6 +173,23 @@ class EngineTests(unittest.TestCase):
         pd.testing.assert_frame_equal(grade,original)
         conflitos=self.f["conflitos_integrados"](grade,coord,proposta,self.s.escolinhas_publicadas_df,self.s.compromissos_externos_df,self.s.professores_df.set_index("Professor"),self.s.turmas_df,self.s.disponibilidade_df,90)
         self.assertTrue(conflitos.empty,conflitos.to_string())
+
+    def test_draft_hash_canonical_and_revision(self):
+        h=self.f["hash_estado_previa"]
+        a='{"matriz":[{"q":2,"nota":NaN}],"regras":{"peso":1}}'
+        b='{"regras":{"peso":1.0},"matriz":[{"nota":null,"q":2.0}]}'
+        self.assertEqual(h(a),h(b))
+        previa={"hash_base":h(a),"rev":10}
+        self.assertTrue(self.f["previa_compativel"](previa,b,10))
+        self.assertFalse(self.f["previa_compativel"](previa,b,11))
+        self.assertFalse(self.f["previa_compativel"](previa,b.replace('2.0','3.0'),10))
+
+    def test_draft_roundtrip_preserves_grade_and_empty_columns(self):
+        grade,coord=self.solve()
+        for df in (grade,coord,pd.DataFrame(columns=["Turma","Dia"])):
+            quadro=self.f["quadro_previa"](df)
+            reloaded=self.f["restaurar_quadro_previa"](json.loads(json.dumps(quadro,sort_keys=True)))
+            pd.testing.assert_frame_equal(df.reset_index(drop=True),reloaded,check_dtype=False)
 
     def test_incomplete_matrix_rejected(self):
         self.s.matriz_df.loc[2,"Aulas_Semana"]=7
