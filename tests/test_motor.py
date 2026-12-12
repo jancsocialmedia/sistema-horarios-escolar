@@ -14,7 +14,7 @@ NAMES = {
     "nomes_docentes", "validar_grupos_compartilhados", "resolver_aulas_fixadas",
     "janelas_coordenacao", "conflito_coordenacao", "datas_suspensas",
     "chave_horario_grade", "assinatura_aula", "indexar_grade_comparacao",
-    "comparar_grades", "gerar_grade_ortools", "diagnosticar_grade",
+    "comparar_grades", "gerar_grade_ortools", "diagnosticar_grade", "auditar_solucao",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
