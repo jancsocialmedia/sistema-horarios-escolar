@@ -1478,7 +1478,13 @@ elif modulo == "Análise da grade histórica":
         sugestoes["Destino registrado"] = sugestoes["Nome histórico"].map(lambda n:mapa.get(n,{}).get("destino",""))
         sugestoes["Situação"] = sugestoes["Nome histórico"].map(lambda n: ("Registrado — "+mapa[n]["tipo"] if mapa[n]["destino"] in cad else "Registrado — falta cadastro individual") if n in mapa else "Conferência necessária")
         previa = hist.copy()
-        previa["Professor"] = previa["Professor"].map(lambda p:" / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(p).split("/")))
+        def docente_previa(r):
+            chave = "disciplina_turno:"+str(r["Disciplina"]).strip()+"|"+str(r["Turno"]).strip()
+            if chave in mapa:
+                return mapa[chave]["destino"]
+            return " / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(r["Professor"]).split("/"))
+        previa["Professor"] = previa.apply(docente_previa,axis=1)
+        regras_turno = pd.DataFrame([{"Disciplina":k.split(":",1)[1].split("|",1)[0],"Turno":k.split("|",1)[1],"Professor":v["destino"]} for k,v in mapa.items() if k.startswith("disciplina_turno:") and "|" in k],columns=["Disciplina","Turno","Professor"])
         matriz_previa = previa.groupby(["Turma","Disciplina","Professor"],dropna=False).size().reset_index(name="Aulas_Semana")
         def situacao_previa(p):
             nomes = [n.strip() for n in p.split("/")]
@@ -1496,9 +1502,12 @@ elif modulo == "Análise da grade histórica":
             st.caption("Não são criados cadastros automaticamente. Compare abreviações, grafias e alterações do corpo docente.")
         with abas[5]:
             st.warning("Prévia para conferência, não grade oficial. As substituições não alteram a história nem a matriz atual.")
+            if not regras_turno.empty:
+                st.caption("Atribuições por disciplina e turno têm prioridade sobre correspondências de nomes.")
+                st.dataframe(regras_turno,hide_index=True,use_container_width=True)
             st.dataframe(matriz_previa,hide_index=True,use_container_width=True)
             st.caption("Aulas compartilhadas e nomes sem cadastro individual precisam de validação antes da geração.")
-        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes,"Previa nova matriz":matriz_previa}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes,"Previa nova matriz":matriz_previa,"Atribuicoes por turno":regras_turno}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 elif modulo == "Diagnóstico de conflitos":
     st.title("Diagnóstico de conflitos")
