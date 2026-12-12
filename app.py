@@ -2112,42 +2112,92 @@ elif modulo == "Professores e carga horária":
 # MÓDULO 4: PLANTÕES PEDAGÓGICOS
 # ==============================================================================
 elif modulo == "Acompanhamentos pedagógicos":
-    st.subheader("📚 Plantões Pedagógicos (Acompanhamento o Ano Inteiro)")
-    st.markdown("""
-    - **Regra de Ouro:** Dois plantões que atendam a **mesma série** nunca podem ocorrer no mesmo dia e horário (permite que o aluno faça sequência de plantões).
-    - **Bloqueio Automático:** O professor escalado no plantão fica automaticamente indisponível para aulas regulares nesse horário (Relógio Único).
-    """)
-
-    plantoes_editados = st.data_editor(
-        st.session_state.plantoes_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        column_config={
-            "Dia": st.column_config.SelectboxColumn("Dia", options=DIAS_SEMANA, required=True),
-            "Professor": st.column_config.SelectboxColumn("Professor", options=st.session_state.professores_df["Professor"].tolist(), required=True),
-        }
-    )
-
-    conflitos = validar_conflitos_plantoes(plantoes_editados)
-    if conflitos:
-        for c in conflitos:
-            st.error(f"⚠️ {c}")
-    else:
-        st.success("✅ Nenhuma colisão de série ou de professor detectada nos plantões.")
-
-    if st.button("💾 Salvar Plantões Pedagógicos", type="primary"):
-        st.session_state.plantoes_df = plantoes_editados
-        _, msg_s = salvar_em_disco()
-        if conflitos:
-            st.warning(f"Plantões salvos ({msg_s}), porém ainda há {len(conflitos)} conflito(s) listado(s) acima.")
+    st.title("Acompanhamento pedagógico")
+    st.caption("Módulo independente. Planeje os atendimentos em contraturno sem mover aulas regulares.")
+    if not st.session_state.plantoes_referencia_df.empty:
+        with st.expander("Referência histórica — somente consulta"):
+            st.dataframe(st.session_state.plantoes_referencia_df,hide_index=True,use_container_width=True)
+            st.download_button("Baixar referência histórica",gerar_excel_bytes({"Historico":st.session_state.plantoes_referencia_df}),file_name="acompanhamentos_referencia.xlsx")
+    oficiais=st.session_state.plantoes_publicados_df
+    c=st.columns(2)
+    c[0].metric("Atendimentos no rascunho",len(st.session_state.plantoes_df))
+    c[1].metric("Atendimentos aprovados",len(oficiais))
+    editados=st.data_editor(st.session_state.plantoes_df,num_rows="dynamic",use_container_width=True,hide_index=True,key="ap_editor_"+str(st.session_state.get("_rev",0)),column_config={
+        "Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA),
+        "Professor":st.column_config.SelectboxColumn(options=st.session_state.professores_df["Professor"].tolist()),
+        "Turno_Origem":st.column_config.SelectboxColumn("Turno em que o aluno estuda",options=["Manhã","Tarde"]),
+        "Fixar":st.column_config.CheckboxColumn("Manter dia, horário e sala",default=False)})
+    if st.button("Salvar rascunho de acompanhamentos"):
+        anterior=st.session_state.plantoes_df.copy()
+        st.session_state.plantoes_df=editados.reset_index(drop=True)
+        ok,msg=salvar_em_disco()
+        if ok:
+            st.session_state.pop("_previa_ap",None)
+            st.success(msg)
         else:
-            st.success(f"Plantões salvos e sincronizados com o Relógio Único! ({msg_s})")
+            st.session_state.plantoes_df=anterior
+    df=st.session_state.plantoes_df
+    st.markdown("#### Gerar proposta independente")
+    regular=st.session_state.grade_gerada_df
+    sem_grade=regular.empty
+    base=aplicar_conciliacao_grade(st.session_state.grade_historica_df,st.session_state.conciliacao_docentes) if sem_grade else regular
+    if sem_grade:
+        st.warning("Sem grade regular aprovada: a proposta é apenas simulação sobre a referência histórica. A publicação exige a grade regular.")
+    coord=pd.concat([st.session_state.coordenacao_df,st.session_state.coordenacao_gerada_df],ignore_index=True)
+    profs=st.session_state.professores_df.set_index("Professor")
+    turmas=st.session_state.turmas_df
+    esc=st.session_state.escolinhas_publicadas_df
+    ext=st.session_state.compromissos_externos_df
+    bloq=st.session_state.disponibilidade_df
+    intervalo=int(st.session_state.regras["intervalo_min"])
+    ref_salas=sorted({texto_celula(x) for x in df.get("Sala",[]) if texto_celula(x)})
+    todas_salas=sorted(set(turmas["Sala"].dropna().astype(str)) | set(ref_salas))
+    salas=st.multiselect("Salas autorizadas para o cálculo",todas_salas,default=ref_salas,key="ap_salas")
+    st.caption("Confira as salas selecionadas. A ocupação da grade regular é respeitada. Salve as alterações no rascunho antes de calcular.")
+    if st.button("Calcular acompanhamentos",type="primary",disabled=not salas or base.empty):
+        st.session_state.pop("_previa_ap",None)
+        with st.spinner("Calculando apenas os acompanhamentos..."):
+            try:
+                proposta,msg=gerar_acompanhamentos(df,base,coord,esc,ext,profs,turmas,bloq,salas,intervalo)
+                if proposta is None:
+                    st.error(msg)
+                else:
+                    st.session_state["_previa_ap"]={"df":proposta,"base":serializar_estado_json(),"msg":msg,"salas":list(salas)}
+            except (ValueError,TypeError,KeyError) as e:
+                st.error(str(e))
+    previa=st.session_state.get("_previa_ap")
+    if previa and (previa["base"]!=serializar_estado_json() or previa["salas"]!=list(salas)):
+        st.session_state.pop("_previa_ap",None)
+        st.warning("Prévia desatualizada. Calcule novamente.")
+        previa=None
+    if previa:
+        st.success(previa["msg"])
+        st.dataframe(previa["df"],hide_index=True,use_container_width=True)
+        st.download_button("Baixar proposta de acompanhamentos",gerar_excel_bytes({"Proposta":previa["df"]}),file_name="acompanhamentos_previa.xlsx")
+        confirmar=st.checkbox("Revisei os professores, as salas e os atendimentos.",key="ap_aprovar_"+str(id(previa)))
+        if st.button("Aprovar acompanhamentos",disabled=sem_grade or not confirmar):
+            anteriores=(st.session_state.plantoes_df,st.session_state.plantoes_publicados_df)
+            st.session_state.plantoes_df=previa["df"].copy()
+            st.session_state.plantoes_publicados_df=previa["df"].copy()
+            ok,msg=salvar_em_disco()
+            if ok:
+                st.session_state.pop("_previa_ap",None)
+                st.success(msg)
+                st.rerun()
+            else:
+                st.session_state.plantoes_df,st.session_state.plantoes_publicados_df=anteriores
+    if not oficiais.empty:
+        st.markdown("#### Horário de acompanhamento aprovado")
+        st.dataframe(oficiais,hide_index=True,use_container_width=True)
+        st.download_button("Baixar horário aprovado",gerar_excel_bytes({"Acompanhamentos":oficiais}),file_name="acompanhamentos_aprovados.xlsx")
 
 # ==============================================================================
 # MÓDULO 5: ESCOLINHAS / OFICINAS E GOOGLE FORMS
 # ==============================================================================
 elif modulo == "Escolinhas culturais e esportivas":
     st.subheader("⚽ Escolinhas, Oficinas e Integração com Google Forms")
+    st.caption("Módulo independente: cadastre os horários da direção como rascunho, confira conflitos e aprove somente os horários conferidos.")
+    st.metric("Escolinhas aprovadas",len(st.session_state.escolinhas_publicadas_df))
 
     esc_editadas = st.data_editor(
         st.session_state.escolinhas_df,
@@ -2160,10 +2210,43 @@ elif modulo == "Escolinhas culturais e esportivas":
             "Professor": st.column_config.SelectboxColumn("Professor", options=st.session_state.professores_df["Professor"].tolist(), required=True),
         }
     )
-    if st.button("💾 Salvar Escolinhas / Oficinas", type="primary"):
-        st.session_state.escolinhas_df = esc_editadas
-        _, msg_s = salvar_em_disco()
-        st.success(f"Escolinhas atualizadas! ({msg_s})")
+    if st.button("Salvar rascunho de escolinhas",type="primary"):
+        anterior=st.session_state.escolinhas_df.copy()
+        st.session_state.escolinhas_df=esc_editadas.reset_index(drop=True)
+        ok,msg=salvar_em_disco()
+        if ok:
+            st.success(msg)
+        else:
+            st.session_state.escolinhas_df=anterior
+    st.markdown("#### Revisão antes da aprovação")
+    esc=st.session_state.escolinhas_df
+    regular=st.session_state.grade_gerada_df
+    coord=pd.concat([st.session_state.coordenacao_df,st.session_state.coordenacao_gerada_df],ignore_index=True)
+    if regular.empty:
+        st.warning("A grade regular ainda não foi aprovada. É possível aprovar escolinhas independentemente; os compromissos aprovados serão considerados na próxima geração regular.")
+    st.caption("Salve primeiro as alterações do rascunho. Professores sem nome, conflitos e códigos duplicados impedem a aprovação. Salas e deslocamentos não informados exigem conferência da direção.")
+    erros=conflitos_integrados(regular,coord,st.session_state.plantoes_publicados_df,esc,st.session_state.compromissos_externos_df,st.session_state.professores_df.set_index("Professor"),st.session_state.turmas_df,st.session_state.disponibilidade_df,int(st.session_state.regras["intervalo_min"]))
+    rel=erros[(erros["Modulo A"]=="Escolinha")|(erros["Modulo B"]=="Escolinha")]
+    duplicados=esc["Codigo"].duplicated().any()
+    if not rel.empty:
+        st.dataframe(rel,hide_index=True,use_container_width=True)
+    if duplicados:
+        st.error("Existem códigos duplicados.")
+    if not esc.empty and rel.empty and not duplicados:
+        st.success("Nenhum conflito detectado no cadastro atual e nos compromissos disponíveis.")
+    confirmar=st.checkbox("Revisei os horários e autorizo a aprovação das escolinhas.",key="esc_aprovar_"+str(st.session_state.get("_rev",0)))
+    if st.button("Aprovar horários das escolinhas",disabled=esc.empty or not rel.empty or duplicados or not confirmar):
+        anterior=st.session_state.escolinhas_publicadas_df.copy()
+        st.session_state.escolinhas_publicadas_df=esc.copy()
+        ok,msg=salvar_em_disco()
+        if ok:
+            st.success(msg)
+            st.rerun()
+        else:
+            st.session_state.escolinhas_publicadas_df=anterior
+    if not st.session_state.escolinhas_publicadas_df.empty:
+        with st.expander("Horários aprovados"):
+            st.dataframe(st.session_state.escolinhas_publicadas_df,hide_index=True,use_container_width=True)
 
     df_esc_det, df_modalidades = calcular_carga_modalidades(st.session_state.escolinhas_df)
     if not df_modalidades.empty:
@@ -2193,9 +2276,9 @@ elif modulo == "Escolinhas culturais e esportivas":
 
     with c_form:
         st.markdown("#### 📋 Texto Pronto para Colar no Google Forms")
-        st.caption("Copie as opções padronizadas abaixo e cole na pergunta de múltipla escolha do seu formulário:")
+        st.caption("Somente as escolinhas aprovadas são incluídas nas opções do formulário.")
         linhas_forms = []
-        for _, r in st.session_state.escolinhas_df.iterrows():
+        for _, r in st.session_state.escolinhas_publicadas_df.iterrows():
             linhas_forms.append(
                 f"[{r['Codigo']}] {r['Modalidade']} ({r['Unidade']}) - {r['Dia']} das {r['Inicio']} às {r['Fim']} | Prof. {r['Professor']} ({r['Publico']})"
             )
@@ -2509,6 +2592,35 @@ elif modulo == "Outras unidades":
                 st.session_state.compromissos_externos_df=anterior
         except (ValueError,TypeError,KeyError) as e:
             st.error(str(e))
+
+elif modulo == "Validação integrada":
+    st.title("Validação integrada")
+    st.caption("Cruza os horários aprovados, a coordenação e a agenda externa. Rascunhos não são tratados como compromissos confirmados.")
+    regular=st.session_state.grade_gerada_df
+    ap=st.session_state.plantoes_publicados_df
+    esc=st.session_state.escolinhas_publicadas_df
+    ext=st.session_state.compromissos_externos_df
+    coord=pd.concat([st.session_state.coordenacao_df,st.session_state.coordenacao_gerada_df],ignore_index=True)
+    c=st.columns(4)
+    c[0].metric("Aulas regulares",len(regular))
+    c[1].metric("Acompanhamentos",len(ap))
+    c[2].metric("Escolinhas",len(esc))
+    c[3].metric("Compromissos externos",len(ext))
+    if regular.empty:
+        st.warning("A grade regular ainda não foi publicada.")
+    if ap.empty and not st.session_state.plantoes_df.empty:
+        st.warning("Há acompanhamentos no rascunho, ainda não aprovados.")
+    if esc.empty and not st.session_state.escolinhas_df.empty:
+        st.warning("Há escolinhas no rascunho, ainda não aprovadas.")
+    if ext.empty:
+        st.warning("Não há compromissos externos cadastrados. A validação interunidades está incompleta se houver professores em comum.")
+    rel=conflitos_integrados(regular,coord,ap,esc,ext,st.session_state.professores_df.set_index("Professor"),st.session_state.turmas_df,st.session_state.disponibilidade_df,int(st.session_state.regras["intervalo_min"]))
+    st.metric("Alertas de integração",len(rel))
+    if rel.empty:
+        st.info("Nenhum conflito de integração detectado nos dados disponíveis. Isso não certifica módulos pendentes.")
+    else:
+        st.dataframe(rel,hide_index=True,use_container_width=True)
+    st.download_button("Baixar horários e auditoria",gerar_excel_bytes({"Regular":regular,"Acompanhamentos":ap,"Escolinhas":esc,"Coordenação":coord,"Outras unidades":ext,"Alertas":rel}),file_name="horarios_integrados.xlsx")
 
 elif modulo == "Fixação e movimentação de aulas":
     st.title("Fixação e movimentação de aulas")
