@@ -147,6 +147,8 @@ def init_session_state():
     for key, cols in SCHEMAS.items():
         if key not in st.session_state:
             st.session_state[key] = pd.DataFrame(columns=cols)
+    if "conciliacao_docentes" not in st.session_state:
+        st.session_state.conciliacao_docentes = {}
     if "regras" not in st.session_state:
         st.session_state.regras = {"coordenacao_min": 60, "intervalo_min": 90, "bloquear_extensao": False}
     if "periodo_letivo" not in st.session_state:
@@ -180,6 +182,7 @@ def serializar_estado_json():
         "grade_historica_df": st.session_state.grade_historica_df.to_dict(orient="records"),
         "ultima_geracao": st.session_state.ultima_geracao,
         "regras": st.session_state.regras,
+        "conciliacao_docentes": st.session_state.conciliacao_docentes,
         "disponibilidade_df": st.session_state.disponibilidade_df.to_dict(orient="records"),
         "preferencias_df": st.session_state.preferencias_df.to_dict(orient="records"),
         "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
@@ -204,6 +207,10 @@ def restaurar_estado_json(json_str):
         st.session_state.periodo_letivo.update(data["periodo_letivo"])
     if isinstance(data.get("regras"), dict):
         st.session_state.regras.update(data["regras"])
+    conciliacao = data.get("conciliacao_docentes", {})
+    if not isinstance(conciliacao,dict) or any(not isinstance(k,str) or not isinstance(v,dict) or not isinstance(v.get("destino"),str) or v.get("tipo") not in ("Identificação","Substituição") for k,v in conciliacao.items()):
+        raise ValueError("Conciliação docente inválida.")
+    st.session_state.conciliacao_docentes = conciliacao
     if "ultima_geracao" in data:
         st.session_state.ultima_geracao = data["ultima_geracao"]
 
@@ -1453,7 +1460,7 @@ elif modulo == "Análise da grade histórica":
         c[1].metric("Vínculos curriculares",len(matriz))
         c[2].metric("Turmas",hist["Turma"].nunique())
         c[3].metric("Docentes identificados",len(carga))
-        abas = st.tabs(["Matriz curricular","Carga docente","Turmas e salas","Aulas compartilhadas","Conferência de cadastros"])
+        abas = st.tabs(["Matriz curricular","Carga docente","Turmas e salas","Aulas compartilhadas","Conferência de cadastros","Prévia da nova matriz"])
         with abas[0]:
             st.caption("Quantidade semanal observada no horário importado, não uma proposta curricular para outro período.")
             filtro = st.multiselect("Filtrar turmas", sorted(matriz["Turma"].astype(str).unique()),key="analise_hist_turmas")
@@ -1466,14 +1473,32 @@ elif modulo == "Análise da grade histórica":
         with abas[3]:
             st.caption("Registros com mais de um nome de professor. Agrupamentos precisam ser confirmados antes de gerar nova grade.")
             st.dataframe(compartilhadas,hide_index=True,use_container_width=True)
+        mapa = st.session_state.conciliacao_docentes
         sugestoes = sugerir_docentes(carga["Professor"],cad)
+        sugestoes["Destino registrado"] = sugestoes["Nome histórico"].map(lambda n:mapa.get(n,{}).get("destino",""))
+        sugestoes["Situação"] = sugestoes["Nome histórico"].map(lambda n: ("Registrado — "+mapa[n]["tipo"] if mapa[n]["destino"] in cad else "Registrado — falta cadastro individual") if n in mapa else "Conferência necessária")
+        previa = hist.copy()
+        previa["Professor"] = previa["Professor"].map(lambda p:" / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(p).split("/")))
+        matriz_previa = previa.groupby(["Turma","Disciplina","Professor"],dropna=False).size().reset_index(name="Aulas_Semana")
+        def situacao_previa(p):
+            nomes = [n.strip() for n in p.split("/")]
+            if any(n not in cad for n in nomes):
+                return "Conferir cadastro individual"
+            if len(nomes)>1:
+                return "Conferir agrupamento"
+            return "Vínculo no cadastro"
+        matriz_previa["Situação"] = matriz_previa["Professor"].map(situacao_previa)
         with abas[4]:
             diverg = carga[carga["Cadastro"]=="Conferir identificação"]
             st.metric("Nomes sem correspondência exata",len(diverg))
             st.dataframe(sugestoes,hide_index=True,use_container_width=True)
-            st.caption("Sugestões textuais não comprovam identidade. Nenhum vínculo é aplicado automaticamente.")
+            st.caption("Sugestões textuais não comprovam identidade. Identificações e substituições registradas são aplicadas apenas à prévia.")
             st.caption("Não são criados cadastros automaticamente. Compare abreviações, grafias e alterações do corpo docente.")
-        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        with abas[5]:
+            st.warning("Prévia para conferência, não grade oficial. As substituições não alteram a história nem a matriz atual.")
+            st.dataframe(matriz_previa,hide_index=True,use_container_width=True)
+            st.caption("Aulas compartilhadas e nomes sem cadastro individual precisam de validação antes da geração.")
+        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes,"Previa nova matriz":matriz_previa}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 elif modulo == "Diagnóstico de conflitos":
     st.title("Diagnóstico de conflitos")
