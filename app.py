@@ -109,6 +109,7 @@ SCHEMAS = {
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "coordenacao_gerada_df": ["Professor","Dia","Inicio","Fim"],
+    "aulas_fixadas_df": ["Turma","Disciplina","Professor","Dia","Horario"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "grade_historica_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "grupos_compartilhados_df": ["Grupo","Turmas","Disciplina","Professor","Aulas_Semana","Horarios_Referencia","Fixar_Referencia"],
@@ -190,6 +191,7 @@ def serializar_estado_json():
         "preferencias_df": st.session_state.preferencias_df.to_dict(orient="records"),
         "coordenacao_df": st.session_state.coordenacao_df.to_dict(orient="records"),
         "coordenacao_gerada_df": st.session_state.coordenacao_gerada_df.to_dict(orient="records"),
+        "aulas_fixadas_df": st.session_state.aulas_fixadas_df.to_dict(orient="records"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
@@ -202,7 +204,7 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
-    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df"):
+    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df"):
         if opcional not in data:
             st.session_state[opcional] = pd.DataFrame(columns=SCHEMAS[opcional])
     for key in SCHEMAS:
@@ -685,6 +687,68 @@ def validar_grupos_compartilhados(matriz, grupos, slots_por_turma):
         raise ValueError("Cadastre todos os vínculos com múltiplos docentes em Aulas compartilhadas.")
     return por_linha,configuracoes
 
+def resolver_aulas_fixadas(fixas,matriz,slots_por_turma,grupos_linha,grupos_cfg,intervalo=0):
+    """Expande uma fixação de grupo para todas as turmas. Rejeita conflitos estruturais."""
+    if not matriz.index.is_unique:
+        raise ValueError("Índices curriculares duplicados.")
+    resultado = set()
+    for _,r in fixas.iterrows():
+        if any(pd.isna(r[k]) or not str(r[k]).strip() for k in ("Turma","Disciplina","Professor","Dia","Horario")):
+            raise ValueError("Preencha todos os campos da aula fixada.")
+        linhas = [i for i,m in matriz.iterrows() if m["Turma"]==r["Turma"] and m["Disciplina"]==r["Disciplina"] and nomes_docentes(m["Professor"])==nomes_docentes(r["Professor"])]
+        if len(linhas)!=1:
+            raise ValueError("Vínculo curricular ausente ou ambíguo: "+str(r["Turma"])+" / "+str(r["Disciplina"]))
+        i = linhas[0]
+        try:
+            a,b = str(r["Horario"]).split(" - ",1)
+            tempo = (str(r["Dia"]).strip(),time_to_min(a.strip()),time_to_min(b.strip()))
+        except (ValueError,TypeError):
+            raise ValueError("Horário fixado inválido.")
+        grupo = grupos_linha.get(i)
+        if grupo is not None:
+            indices,comuns = grupos_cfg[grupo]
+            if tempo not in comuns:
+                raise ValueError("Horário incompatível com o grupo "+grupo)
+        else:
+            indices = [i]
+        for idx in indices:
+            turma = matriz.loc[idx,"Turma"]
+            candidatos = [j for j,sl in enumerate(slots_por_turma[turma]) if (sl["Dia"],sl["Min_Ini"],sl["Min_Fim"])==tempo]
+            if len(candidatos)!=1:
+                raise ValueError("Horário indisponível para "+str(turma))
+            resultado.add((idx,candidatos[0]))
+    # Inclui os grupos integralmente fixados na configuração, mesmo sem linhas manuais.
+    for grupo,(indices,comuns) in grupos_cfg.items():
+        if len(comuns)!=int(matriz.loc[indices[0],"Aulas_Semana"]):
+            continue
+        for idx in indices:
+            turma = matriz.loc[idx,"Turma"]
+            for j,sl in enumerate(slots_por_turma[turma]):
+                if (sl["Dia"],sl["Min_Ini"],sl["Min_Fim"]) in comuns:
+                    resultado.add((idx,j))
+    for i in {i for i,j in resultado}:
+        if sum(idx==i for idx,j in resultado)>int(matriz.loc[i,"Aulas_Semana"]):
+            raise ValueError("Fixações excedem a carga semanal: "+str(matriz.loc[i,"Turma"])+" / "+str(matriz.loc[i,"Disciplina"]))
+    ocupacoes = []
+    for i,j in sorted(resultado):
+        r = matriz.loc[i]
+        sl = slots_por_turma[r["Turma"]][j]
+        grupo = grupos_linha.get(i)
+        profs = set(nomes_docentes(r["Professor"]))
+        for outro,so,go,po in ocupacoes:
+            if sl["Dia"]!=so["Dia"]:
+                continue
+            sobrepoe = intervals_overlap(sl["Min_Ini"],sl["Min_Fim"],so["Min_Ini"],so["Min_Fim"])
+            mesmo_evento = grupo is not None and grupo==go and sl["Min_Ini"]==so["Min_Ini"] and sl["Min_Fim"]==so["Min_Fim"]
+            if sobrepoe and (sl["Turma"]==so["Turma"] or sl["Sala"]==so["Sala"] or (profs & po and not mesmo_evento)):
+                raise ValueError("Conflito entre fixações: "+str(sl["Turma"])+" / "+str(so["Turma"])+" em "+sl["Dia"])
+            if profs & po and sl["Turno"]!=so["Turno"]:
+                manha,tarde = (sl,so) if sl["Turno"]=="Manhã" else (so,sl)
+                if tarde["Min_Ini"]-manha["Min_Fim"]<intervalo:
+                    raise ValueError("Intervalo entre turnos insuficiente nas fixações.")
+        ocupacoes.append((i,sl,grupo,profs))
+    return resultado
+
 def janelas_coordenacao(config,duracao,compromissos,professor):
     """Candidatos dentro dos turnos, nas fronteiras de aulas e compromissos."""
     if duracao<=0:
@@ -769,6 +833,7 @@ def gerar_grade_ortools():
 
     try:
         grupos_linha, grupos_cfg = validar_grupos_compartilhados(matriz_df,st.session_state.grupos_compartilhados_df,slots_por_turma)
+        fixacoes = resolver_aulas_fixadas(st.session_state.aulas_fixadas_df,matriz_df,slots_por_turma,grupos_linha,grupos_cfg,int(st.session_state.regras["intervalo_min"]))
     except ValueError as e:
         return None,str(e)
     compromissos_prof = {p: [] for p in profs_df.index}
@@ -900,6 +965,10 @@ def gerar_grade_ortools():
             return None, f"Impossível alocar {m_row['Disciplina']} ({prof}) na {turma}: precisa de {qtd_aulas} aulas, mas só há {len(vars_desta_linha)} horários livres compatíveis."
         model.Add(sum(vars_desta_linha) == qtd_aulas)
 
+    for i,j in fixacoes:
+        if (i,j) not in x:
+            return None,"Uma aula fixada está incompatível com bloqueios, atividades ou coordenação: "+str(matriz_df.loc[i,"Turma"])+" / "+str(matriz_df.loc[i,"Disciplina"])
+        model.Add(x[(i,j)]==1)
     # Sincroniza todos os participantes de um grupo por dia e minuto exatos.
     for grupo,(indices,comuns) in grupos_cfg.items():
         por_indice = {}
@@ -1227,6 +1296,7 @@ with st.sidebar:
             "Acompanhamentos pedagógicos",
             "Escolinhas culturais e esportivas",
             "Geração da grade regular",
+            "Fixação e movimentação de aulas",
             "Consulta de horários",
             "Impressão e relatórios",
             "Histórico de versões"
@@ -1761,6 +1831,70 @@ elif modulo == "Diagnóstico de conflitos":
         st.caption("Nomes são comparados literalmente após separar docentes por barra. Possível compartilhamento não é confirmação. Acompanhamentos, escolinhas, disponibilidade e coordenação ainda não fazem parte deste diagnóstico.")
         st.download_button("Baixar diagnóstico em Excel",gerar_excel_bytes({"Diagnostico":diag}),file_name="diagnostico_grade.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+elif modulo == "Fixação e movimentação de aulas":
+    st.title("Fixação e movimentação de aulas")
+    st.caption("A fixação é uma restrição obrigatória para a próxima geração. Não modifica a grade vigente nem a histórica.")
+    fixas = st.session_state.aulas_fixadas_df
+    matriz = st.session_state.matriz_df
+    turmas = st.session_state.turmas_df
+    def conferir_fixacoes(df):
+        slots = {r["Turma"]:obter_slots_ativos_turma(r) for _,r in turmas.iterrows()}
+        gl,gc = validar_grupos_compartilhados(matriz,st.session_state.grupos_compartilhados_df,slots)
+        return resolver_aulas_fixadas(df,matriz,slots,gl,gc,int(st.session_state.regras["intervalo_min"]))
+    def gravar_fixacoes(df):
+        conferir_fixacoes(df)
+        anterior = st.session_state.aulas_fixadas_df.copy()
+        st.session_state.aulas_fixadas_df = df.reset_index(drop=True)
+        ok,msg = salvar_em_disco()
+        if not ok:
+            st.session_state.aulas_fixadas_df = anterior
+            st.error("Fixações não gravadas. Cadastro anterior preservado.")
+        else:
+            st.success(msg)
+            st.rerun()
+    if matriz.empty or turmas.empty:
+        st.info("Cadastre as turmas e matriz curricular antes de fixar aulas.")
+    else:
+        st.metric("Fixações cadastradas",len(fixas))
+        with st.expander("Adicionar fixação ou solicitar movimentação",expanded=True):
+            turma = st.selectbox("Turma",sorted(set(matriz["Turma"]) & set(turmas["Turma"])),key="fix_turma")
+            recorte = matriz[matriz["Turma"]==turma]
+            if not recorte.empty:
+                idx = st.selectbox("Disciplina e professor",recorte.index.tolist(),format_func=lambda i:str(recorte.loc[i,"Disciplina"])+" — "+str(recorte.loc[i,"Professor"]),key="fix_vinculo")
+                linha = recorte.loc[idx]
+                slots = obter_slots_ativos_turma(turmas[turmas["Turma"]==turma].iloc[0])
+                ref = st.session_state.grade_gerada_df
+                if ref.empty:
+                    ref = aplicar_conciliacao_grade(st.session_state.grade_historica_df,st.session_state.conciliacao_docentes)
+                    st.caption("Horários atuais exibidos: referência histórica atualizada, não grade oficial.")
+                ocupadas = ref[ref["Turma"]==turma]
+                def rotulo_slot(sl):
+                    h = sl["Inicio"]+" - "+sl["Fim"]
+                    atual = ocupadas[(ocupadas["Dia"]==sl["Dia"]) & (ocupadas["Horario"]==h)]
+                    return sl["Dia"]+" | "+h+(" | "+str(atual.iloc[0]["Disciplina"])+" — "+str(atual.iloc[0]["Professor"]) if not atual.empty else "")
+                if slots:
+                    j = st.selectbox("Horário desejado",list(range(len(slots))),format_func=lambda j:rotulo_slot(slots[j]),key="fix_slot")
+                    sl = slots[j]
+                    if len(nomes_docentes(linha["Professor"]))>1:
+                        st.info("A fixação se estende automaticamente a todas as turmas do agrupamento.")
+                    if st.button("Adicionar fixação",key="fix_adicionar"):
+                        nova = {"Turma":turma,"Disciplina":linha["Disciplina"],"Professor":linha["Professor"],"Dia":sl["Dia"],"Horario":sl["Inicio"]+" - "+sl["Fim"]}
+                        try:
+                            df = pd.concat([fixas,pd.DataFrame([nova])],ignore_index=True).drop_duplicates()
+                            gravar_fixacoes(df)
+                        except (ValueError,TypeError,KeyError) as e:
+                            st.error(str(e))
+        st.subheader("Fixações vigentes")
+        editadas = st.data_editor(fixas,num_rows="dynamic",hide_index=True,use_container_width=True,key="fix_editor_"+str(st.session_state.get("_rev",0)))
+        if st.button("Validar e salvar alterações nas fixações",key="fix_editar"):
+            try:
+                gravar_fixacoes(editadas)
+            except (ValueError,TypeError,KeyError) as e:
+                st.error(str(e))
+        if not fixas.empty:
+            st.download_button("Baixar fixações",gerar_excel_bytes({"Aulas fixadas":fixas}),file_name="aulas_fixadas.xlsx")
+        st.warning("Para mover uma aula já fixada, altere ou remova sua fixação anterior. A geração é uma ação separada. Disponibilidade, atividades, coordenação e viabilidade global são verificadas pelo motor; a validação aqui verifica a estrutura das fixações.")
+
 elif modulo == "Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
 
@@ -1787,6 +1921,7 @@ elif modulo == "Geração da grade regular":
     st.markdown("#### 2. Trava de Segurança do Motor de Cálculo")
     st.warning("🔒 **Proteção Ativa:** O sistema nunca recalcula a grade automaticamente ao abrir ou navegar pelas abas. Para gerar ou sobrescrever a grade oficial, marque a confirmação abaixo e clique no botão.")
 
+    st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais cadastradas, além dos agrupamentos fixados. O motor deve respeitá-las ou não gerar nova grade.")
     confirmar_calculo = st.checkbox("Confirmo que desejo executar o motor matemático e substituir a grade atual.")
 
     if st.button("🚀 Gerar Grade Horária Oficial Agora", type="primary", disabled=not confirmar_calculo):
@@ -1794,11 +1929,16 @@ elif modulo == "Geração da grade regular":
             st.session_state.pop("_coord_resultado_temporario",None)
             df_res, msg = gerar_grade_ortools()
             if df_res is not None:
+                anteriores = (st.session_state.grade_gerada_df.copy(),st.session_state.coordenacao_gerada_df.copy(),st.session_state.ultima_geracao)
                 st.session_state.coordenacao_gerada_df = st.session_state.pop("_coord_resultado_temporario")
                 st.session_state.grade_gerada_df = df_res
                 st.session_state.ultima_geracao = datetime.now().strftime("%d/%m/%Y às %H:%M:%S")
-                _, msg_s = salvar_em_disco()
-                st.success(f"{msg} ({msg_s})")
+                ok,msg_s = salvar_em_disco()
+                if ok:
+                    st.success(f"{msg} ({msg_s})")
+                else:
+                    st.session_state.grade_gerada_df,st.session_state.coordenacao_gerada_df,st.session_state.ultima_geracao = anteriores
+                    st.error("Nova grade não gravada. A grade anterior foi preservada.")
             else:
                 st.error(msg)
 
@@ -2079,7 +2219,7 @@ elif modulo == "Histórico de versões":
                         pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
                         if pendente:
                             st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
-                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
                         if not completa:
                             st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
                         confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
