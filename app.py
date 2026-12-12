@@ -1413,7 +1413,7 @@ def gerar_acompanhamentos(df,grade,coord,esc,externos,professores,turmas,bloquei
         return None,"Auditoria rejeitou a proposta de acompanhamento."
     return saida,"Proposta viável, sem alteração da grade regular."
 
-def gerar_grade_ortools(referencia=None):
+def gerar_grade_ortools(referencia=None,limite_segundos=None):
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
         return None, "Preencha turmas, professores e matriz curricular antes de gerar."
@@ -1588,6 +1588,8 @@ def gerar_grade_ortools(referencia=None):
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
             x[(m_idx, s_idx)] = var
             anterior = referencia_indexada.get((str(turma).strip(),str(slot["Dia"]).strip(),slot["Inicio"]+" - "+slot["Fim"]))
+            if referencia_indexada and anterior is not None:
+                model.AddHint(var,int(anterior[0]==str(m_row["Disciplina"]).strip() and anterior[1]==profs and anterior[2]==str(slot["Sala"]).strip()))
             if anterior is not None and anterior[0]==str(m_row["Disciplina"]).strip():
                 manter_disciplina.append(var)
                 if anterior[1]==profs and anterior[2]==str(slot["Sala"]).strip():
@@ -1632,35 +1634,56 @@ def gerar_grade_ortools(referencia=None):
                 for v in presentes[1:]:
                     model.Add(v==presentes[0])
 
-    for (turma, s_idx), v_list in alocacoes_por_turma_slot.items():
-        model.Add(sum(v_list) <= 1)
+    # A matriz tem exatamente tantos tempos quanto cada turma dispõe.
+    # Explicitar a igualdade reforça a propagação do solver.
+    for turma,slots in slots_por_turma.items():
+        for j in range(len(slots)):
+            vs=alocacoes_por_turma_slot.get((turma,j),[])
+            if not vs:
+                return None,"Nenhuma aula disponível para um dos tempos de "+str(turma)
+            model.Add(sum(vs)==1)
+
+    def compactar_ocupacoes(lista,nome):
+        por_tempo={}
+        for sl,v in lista:
+            chave=(sl["Dia"],sl["Turno"],sl["Min_Ini"],sl["Min_Fim"])
+            por_tempo.setdefault(chave,[]).append((sl,v))
+        saida=[]
+        for pares in por_tempo.values():
+            sl=pares[0][0]
+            if len(pares)==1:
+                saida.append((sl,pares[0][1]))
+            else:
+                ativo=model.NewBoolVar(nome)
+                # A igualdade com uma variável booleana também impede dois
+                # eventos distintos no mesmo intervalo exato.
+                model.Add(sum(v for _,v in pares)==ativo)
+                saida.append((sl,ativo))
+        return saida
 
     for ocupacoes in alocacoes_por_sala.values():
-        for i, (s1, v1) in enumerate(ocupacoes):
-            for s2, v2 in ocupacoes[i+1:]:
-                if intervals_overlap(s1["Min_Ini"], s1["Min_Fim"], s2["Min_Ini"], s2["Min_Fim"]):
-                    model.Add(v1 + v2 <= 1)
+        agrupadas=compactar_ocupacoes(ocupacoes,"sala_ocupada")
+        for i,(s1,v1) in enumerate(agrupadas):
+            for s2,v2 in agrupadas[i+1:]:
+                if intervals_overlap(s1["Min_Ini"],s1["Min_Fim"],s2["Min_Ini"],s2["Min_Fim"]):
+                    model.Add(v1+v2<=1)
 
-    for prof, lista_slot_var in alocacoes_por_prof.items():
-        n = len(lista_slot_var)
-        for i in range(n):
-            slot1, var1 = lista_slot_var[i]
-            for j in range(i + 1, n):
-                slot2, var2 = lista_slot_var[j]
-                if slot1["Dia"] == slot2["Dia"]:
-                    if intervals_overlap(slot1["Min_Ini"], slot1["Min_Fim"], slot2["Min_Ini"], slot2["Min_Fim"]):
-                        model.Add(var1 + var2 <= 1)
-                    elif slot1["Turno"] != slot2["Turno"]:
-                        manha, tarde = (slot1, slot2) if slot1["Turno"] == "Manhã" else (slot2, slot1)
-                        if tarde["Min_Ini"] - manha["Min_Fim"] < int(st.session_state.regras["intervalo_min"]):
-                            model.Add(var1 + var2 <= 1)
-
-        if prof in profs_df.index:
-            max_dia = int(profs_df.loc[prof, "Max_Aulas_Dia"])
-            for dia in DIAS_SEMANA:
-                vars_dia = [v for (sl, v) in lista_slot_var if sl["Dia"] == dia]
-                if vars_dia:
-                    model.Add(sum(vars_dia) <= max_dia)
+    for prof,lista in alocacoes_por_prof.items():
+        lista_slot_var=compactar_ocupacoes(lista,"docente_ocupado")
+        alocacoes_por_prof[prof]=lista_slot_var
+        por_dia={}
+        for sl,v in lista_slot_var:
+            por_dia.setdefault(sl["Dia"],[]).append((sl,v))
+        for pares in por_dia.values():
+            for i,(slot1,var1) in enumerate(pares):
+                for slot2,var2 in pares[i+1:]:
+                    if intervals_overlap(slot1["Min_Ini"],slot1["Min_Fim"],slot2["Min_Ini"],slot2["Min_Fim"]):
+                        model.Add(var1+var2<=1)
+                    elif slot1["Turno"]!=slot2["Turno"]:
+                        manha,tarde=(slot1,slot2) if slot1["Turno"]=="Manhã" else (slot2,slot1)
+                        if tarde["Min_Ini"]-manha["Min_Fim"]<intervalo:
+                            model.Add(var1+var2<=1)
+            model.Add(sum(v for _,v in pares)<=int(profs_df.loc[prof,"Max_Aulas_Dia"]))
 
     # A coordenação é planejada junto às aulas. Horários manuais suficientes
     # são mantidos; um bloco parcial não substitui os minutos consecutivos.
@@ -1745,7 +1768,8 @@ def gerar_grade_ortools(referencia=None):
     if erro_modelo:
         return None,"Modelo matemático inválido: "+erro_modelo
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 30.0 if referencia_indexada else 15.0
+    padrao = 90.0 if len(x)>5000 else (30.0 if referencia_indexada else 15.0)
+    solver.parameters.max_time_in_seconds = max(1.0,min(180.0,float(limite_segundos if limite_segundos is not None else padrao)))
     status = solver.Solve(model)
 
     if status == cp_model.UNKNOWN:
@@ -2870,12 +2894,14 @@ elif modulo == "Geração da grade regular":
         st.warning("Não existe grade nessa fonte. Escolha outra estratégia.")
     if referencia is not None:
         st.caption("Prioridade: manter a disciplina no mesmo horário; depois manter professor e sala; por fim otimizar as demais preferências. Fixações e restrições continuam obrigatórias.")
+    limite_calculo=st.selectbox("Tempo máximo de cálculo (segundos)",[30,60,90,120,180],index=2,key="limite_calculo_grade")
+    st.caption("O limite é de busca matemática. Uma solução viável pode ser retornada antes do limite; o tempo de preparação e auditoria é adicional.")
     if st.button("Calcular prévia",type="primary",disabled=sem_ref):
         st.session_state.pop("_previa_grade",None)
         st.session_state.pop("_coord_resultado_temporario",None)
         with st.spinner("Calculando uma proposta de grade..."):
             base_snapshot = serializar_estado_json()
-            df_res,msg = gerar_grade_ortools(referencia)
+            df_res,msg = gerar_grade_ortools(referencia,limite_calculo)
             if df_res is not None:
                 base_comparacao = referencia if referencia is not None else st.session_state.grade_gerada_df
                 try:
