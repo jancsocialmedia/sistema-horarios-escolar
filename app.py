@@ -2651,9 +2651,14 @@ elif modulo == "Controle de substituições":
         else:
             aulas=grade[grade.Dia==dia].reset_index(drop=True)
             if not aulas.empty:
-                turma=st.selectbox("Turma",sorted(aulas.Turma.unique()),key="sub_turma")
+                titulares=sorted({p for valor in aulas.Professor for p in nomes_docentes(valor)})
+                titular=st.selectbox("Professor ausente",titulares,key="sub_titular")
+                aulas=aulas[aulas.Professor.map(lambda valor:titular in nomes_docentes(valor))].reset_index(drop=True)
+                st.caption(f"{len(aulas)} aula(s) do professor nesta data. Selecione uma turma para registrar a cobertura.")
+                st.dataframe(aulas[["Turma","Turno","Horario","Disciplina"]],hide_index=True,use_container_width=True)
+                turma=st.selectbox("Turma",sorted(aulas.Turma.unique()),key="sub_turma_"+titular)
                 aulas=aulas[aulas.Turma==turma].reset_index(drop=True)
-                j=st.selectbox("Aula a cobrir",list(aulas.index),format_func=lambda i:str(aulas.loc[i,"Horario"])+" | "+str(aulas.loc[i,"Disciplina"])+" | "+str(aulas.loc[i,"Professor"]),key="sub_aula")
+                j=st.selectbox("Aula a cobrir",list(aulas.index),format_func=lambda i:str(aulas.loc[i,"Horario"])+" | "+str(aulas.loc[i,"Disciplina"]),key="sub_aula_"+titular+"_"+turma)
                 aula=aulas.loc[j].to_dict()
                 try:
                     eventos,erros=eventos_compartilhados_integracao(grade,pd.concat([st.session_state.coordenacao_df,st.session_state.coordenacao_gerada_df],ignore_index=True),st.session_state.plantoes_publicados_df,st.session_state.escolinhas_publicadas_df,st.session_state.compromissos_externos_df,st.session_state.professores_df.set_index("Professor"),st.session_state.turmas_df)
@@ -2670,7 +2675,7 @@ elif modulo == "Controle de substituições":
                             tipo=st.radio("Tipo de cobertura",["Aula da disciplina","Atividade supervisionada"] if mesma else ["Atividade supervisionada"],key="sub_tipo")
                             motivo=st.selectbox("Motivo administrativo",["Ausência","Licença","Formação","Compromisso institucional","Outro"],key="sub_motivo")
                             st.caption("Não registre diagnóstico, CID ou informação médica. A atuação na matriz não comprova habilitação profissional.")
-                            confirmar=st.checkbox("Confirmei a disponibilidade com o professor, sua habilitação quando necessária e os demais compromissos.",key="sub_confirma_"+str(data)+"_"+turma+"_"+str(j)+"_"+p)
+                            confirmar=st.checkbox("Confirmei a disponibilidade com o professor, sua habilitação quando necessária e os demais compromissos.",key="sub_confirma_"+str(data)+"_"+titular+"_"+turma+"_"+aula["Horario"]+"_"+p)
                             if st.button("Confirmar substituição",disabled=not confirmar,type="primary"):
                                 a,b=ler_intervalo(*aula["Horario"].split(" - ",1))
                                 agora=pd.Timestamp.now(tz="UTC").isoformat()
