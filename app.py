@@ -93,9 +93,26 @@ def calendario_da_unidade(unidade,periodo_principal,eventos_principais,calendari
     cal=calendarios.get(unidade["id"],{})
     return dict(cal.get("periodo",{"inicio":"","fim":""})),pd.DataFrame(cal.get("eventos",[]),columns=SCHEMAS["calendario_df"])
 
-def gravar_calendario_unidade(unidade,periodo,eventos):
+def gravar_calendario_unidade(unidade,periodo,eventos,ambiente=None):
     periodo=validar_periodo_calendario(periodo.get("inicio"),periodo.get("fim"))
     eventos=validar_eventos_calendario(eventos)
+    if unidade["situacao"]!="operacional" and api_config():
+        if not ambiente or ambiente.get("origem")!="independente" or ambiente.get("unidade_id")!=unidade["id"]:
+            raise ValueError("Ambiente independente não identificado. Nenhum dado foi salvo.")
+        inst=st.session_state["_workspace_loaded"]
+        token=token_atual()
+        if not st.session_state.get("_edicao_ativa") or not renovar_edicao(inst,token,"Calendário acadêmico"):
+            raise ValueError("Reserve a edição antes de confirmar o calendário.")
+        revisao=int(ambiente["revisao"])
+        dados=dict(ambiente["dados"])
+        dados["periodo_letivo"]=periodo
+        dados["calendario_df"]=eventos.to_dict("records")
+        linhas=api_request("/rest/v1/ambientes_unidades?instituicao_id=eq."+inst+"&unidade_id=eq."+unidade["id"]+"&revisao=eq."+str(revisao),"PATCH",{"dados":dados,"revisao":revisao+1},token,"return=representation")
+        if not linhas or linhas[0]["revisao"]!=revisao+1:
+            raise ValueError("Revisão alterada por outra sessão. Atualize a página e confira novamente.")
+        st.session_state["_aviso_calendario"]="Calendário salvo no ambiente independente de "+unidade["nome"]+"."
+        st.rerun()
+        return
     anterior=st.session_state.calendarios_unidades.copy()
     periodo_ant=dict(st.session_state.periodo_letivo)
     eventos_ant=st.session_state.calendario_df.copy()
@@ -669,7 +686,7 @@ def entrar_workspace():
                 liberar_edicao(anterior_inst,remover_presenca=True)
             # Não herdar dados de outro usuário/instituição.
             for k in list(st.session_state.keys()):
-                if k not in ("_auth","_workspace","_ambiente","_licenca_situacao","_sessao_edicao","_edicao_ativa"):
+                if k not in ("_auth","_workspace","_ambiente","_licenca_situacao","_sessao_edicao","_edicao_ativa","_unidade_selecao"):
                     del st.session_state[k]
             init_session_state()
             linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao,atualizado_em&instituicao_id=eq." + escolhido, token=token)
@@ -1704,6 +1721,14 @@ def consultar_cadastro_unidades():
     coordenadores=api_request("/rest/v1/coordenadores_cadastro?select=*&instituicao_id=eq."+inst+"&order=nome",token=token) or []
     return unidades,coordenadores
 
+def consultar_ambiente_unidade(uid):
+    inst=str(uuid.UUID(st.session_state["_workspace_loaded"]))
+    uid=str(uuid.UUID(uid))
+    linhas=api_request("/rest/v1/ambientes_unidades?select=*&instituicao_id=eq."+inst+"&unidade_id=eq."+uid,token=token_atual()) or []
+    if len(linhas)!=1:
+        raise ValueError("Provisionamento da unidade não confirmado.")
+    return linhas[0]
+
 def segmento_remuneracao(segmento):
     # A classificação vem da turma efetivamente coberta, não do cargo do substituto.
     t=texto_celula(segmento).casefold()
@@ -2504,8 +2529,33 @@ with col_title:
     </div>
     """, unsafe_allow_html=True)
 
+unidade_selecionada=None
+ambiente_selecionado=None
+em_preparacao=False
 with st.sidebar:
     if api_config():
+        try:
+            unidades_menu,_=consultar_cadastro_unidades()
+            if unidades_menu:
+                ids_menu=[u["id"] for u in unidades_menu]
+                padrao_menu=next((i for i,u in enumerate(unidades_menu) if u["situacao"]=="operacional"),0)
+                if st.session_state.get("_unidade_selecao") not in ids_menu:
+                    st.session_state.pop("_unidade_selecao",None)
+                unidade_id=st.selectbox("Unidade",ids_menu,index=padrao_menu,format_func=lambda k:next(u["apelido"]+(" — preparação" if u["situacao"]=="planejada" else "") for u in unidades_menu if u["id"]==k),key="_unidade_selecao")
+                unidade_selecionada=next(u for u in unidades_menu if u["id"]==unidade_id)
+                ambiente_selecionado=consultar_ambiente_unidade(unidade_id)
+                em_preparacao=unidade_selecionada["situacao"]!="operacional"
+                if em_preparacao!=(ambiente_selecionado["origem"]=="independente"):
+                    raise ValueError("Origem do ambiente incompatível")
+                st.caption(unidade_selecionada["nome"])
+                if em_preparacao:
+                    st.caption("Ambiente independente • em preparação")
+            else:
+                em_preparacao=True
+                st.info("Cadastre a primeira unidade.")
+        except Exception:
+            st.error("Não foi possível identificar a unidade com segurança.")
+            st.stop()
         if hasattr(st,"fragment"):
             st.fragment(run_every=30)(painel_presenca)()
         else:
@@ -2525,10 +2575,16 @@ with st.sidebar:
         permitidos={"Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios","Relatórios de substituições"}
         categorias={c:[m for m in itens if m in permitidos] for c,itens in categorias.items()}
         categorias={c:itens for c,itens in categorias.items() if itens}
+    if em_preparacao:
+        categorias={"Início":["Preparação da unidade"]}
+        if edicao_liberada and unidade_selecionada:
+            categorias["Cadastros"]=["Calendário acadêmico"]
+        if edicao_liberada and st.session_state.get("_papel_workspace")=="admin":
+            categorias["Administração"]=["Unidades e coordenadores"]
     anterior=st.session_state.get("modulo_atual")
     nomes_categorias=list(categorias)
     categoria_padrao=next((c for c,itens in categorias.items() if anterior in itens),nomes_categorias[0])
-    sufixo="edicao" if edicao_liberada else "consulta"
+    sufixo=("edicao" if edicao_liberada else "consulta")+"_"+str((unidade_selecionada or {}).get("id","local"))
     categoria=st.selectbox("Categoria",nomes_categorias,index=nomes_categorias.index(categoria_padrao),key="nav_categoria_"+sufixo)
     modulos=categorias[categoria]
     if len(modulos)==1:
@@ -2538,61 +2594,66 @@ with st.sidebar:
     st.session_state["modulo_atual"]=modulo
     st.caption(categoria+" / "+modulo)
     st.divider()
-    with st.expander("Backup e restauração",expanded=False):
-        st.caption("Backup de segurança: contém também as duas logomarcas.")
-        st.markdown("""<style>
-        .st-key-backup_baixar button {background:#235C70 !important;color:#fff !important;border-color:#235C70 !important;}
-        .st-key-backup_restaurar button:not(:disabled) {background:#B45309 !important;color:#fff !important;border-color:#B45309 !important;}
-        .st-key-backup_gravar button {background:#15803D !important;color:#fff !important;border-color:#15803D !important;}
-        </style>""", unsafe_allow_html=True)
-        if not api_config():
-            st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
-        st.download_button(
-            label="⬇️ Baixar backup (.json)",
-            data=serializar_estado_json().encode("utf-8"),
-            file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
-            mime="application/json",
-            use_container_width=True, key="backup_baixar",disabled=api_config() and st.session_state.get("_papel_workspace")=="leitor"
-        )
-        st.divider()
-        arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json",disabled=not edicao_liberada) if edicao_liberada else None
-        if arq_backup is not None:
-            st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
-            confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
-            if st.button("Confirmar restauração", disabled=not confirmar, use_container_width=True, key="backup_restaurar"):
-                anterior = serializar_estado_json()
-                try:
-                    restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
-                except Exception:
-                    restaurar_estado_json(anterior)
-                    st.error("Arquivo inválido. O estado anterior foi restaurado.")
-                else:
-                    ok, msg = salvar_em_disco()
-                    if ok:
-                        st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
-                        st.rerun()
-                    else:
+    if em_preparacao:
+        if ambiente_selecionado and st.session_state.get("_papel_workspace") in ("admin","editor"):
+            st.download_button("Baixar backup desta unidade em preparação",json.dumps(ambiente_selecionado,ensure_ascii=False,indent=2).encode("utf-8"),file_name="preparacao_"+ambiente_selecionado["unidade_id"]+".json",mime="application/json")
+        st.caption("A restauração do backup da Sede não está disponível neste ambiente.")
+    else:
+        with st.expander("Backup e restauração",expanded=False):
+            st.caption("Backup de segurança: contém também as duas logomarcas.")
+            st.markdown("""<style>
+            .st-key-backup_baixar button {background:#235C70 !important;color:#fff !important;border-color:#235C70 !important;}
+            .st-key-backup_restaurar button:not(:disabled) {background:#B45309 !important;color:#fff !important;border-color:#B45309 !important;}
+            .st-key-backup_gravar button {background:#15803D !important;color:#fff !important;border-color:#15803D !important;}
+            </style>""", unsafe_allow_html=True)
+            if not api_config():
+                st.warning("Os dados ficam nesta sessão. Baixe um backup antes de fechar ou atualizar.")
+            st.download_button(
+                label="⬇️ Baixar backup (.json)",
+                data=serializar_estado_json().encode("utf-8"),
+                file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                mime="application/json",
+                use_container_width=True, key="backup_baixar",disabled=api_config() and st.session_state.get("_papel_workspace")=="leitor"
+            )
+            st.divider()
+            arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json",disabled=not edicao_liberada) if edicao_liberada else None
+            if arq_backup is not None:
+                st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
+                confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
+                if st.button("Confirmar restauração", disabled=not confirmar, use_container_width=True, key="backup_restaurar"):
+                    anterior = serializar_estado_json()
+                    try:
+                        restaurar_estado_json(arq_backup.getvalue().decode("utf-8"))
+                    except Exception:
                         restaurar_estado_json(anterior)
-                        st.error("Restauração não confirmada no banco. Estado anterior mantido na sessão.")
-    if st.session_state.get("_aviso_backup"):
-        st.success(st.session_state.pop("_aviso_backup"))
-    if api_config():
-        st.divider()
-        if st.button("Salvar tudo no banco", use_container_width=True, key="backup_gravar",disabled=not edicao_liberada):
-            ok, msg = salvar_em_disco()
-            if ok:
-                st.success(msg)
-        ultima = st.session_state.get("_ultima_gravacao")
-        if ultima:
-            try:
-                hora = pd.Timestamp(ultima).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y às %H:%M:%S")
-                st.caption("Última gravação confirmada: " + hora + " (Brasília)")
-            except Exception:
-                st.caption("Última gravação: " + str(ultima))
-        if st.session_state.get("_rev", 0) > 0 and serializar_estado_json() == st.session_state.get("_saved_state"):
-            st.success("Dados sincronizados")
-        else:
-            st.warning("Gravação pendente de confirmação.")
+                        st.error("Arquivo inválido. O estado anterior foi restaurado.")
+                    else:
+                        ok, msg = salvar_em_disco()
+                        if ok:
+                            st.session_state["_aviso_backup"] = "Backup restaurado. " + msg
+                            st.rerun()
+                        else:
+                            restaurar_estado_json(anterior)
+                            st.error("Restauração não confirmada no banco. Estado anterior mantido na sessão.")
+        if st.session_state.get("_aviso_backup"):
+            st.success(st.session_state.pop("_aviso_backup"))
+        if api_config():
+            st.divider()
+            if st.button("Salvar tudo no banco", use_container_width=True, key="backup_gravar",disabled=not edicao_liberada):
+                ok, msg = salvar_em_disco()
+                if ok:
+                    st.success(msg)
+            ultima = st.session_state.get("_ultima_gravacao")
+            if ultima:
+                try:
+                    hora = pd.Timestamp(ultima).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y às %H:%M:%S")
+                    st.caption("Última gravação confirmada: " + hora + " (Brasília)")
+                except Exception:
+                    st.caption("Última gravação: " + str(ultima))
+            if st.session_state.get("_rev", 0) > 0 and serializar_estado_json() == st.session_state.get("_saved_state"):
+                st.success("Dados sincronizados")
+            else:
+                st.warning("Gravação pendente de confirmação.")
     st.divider()
     st.caption("Licença: "+str(st.session_state.get("_licenca_situacao","Ambiente temporário")))
     # O relógio único continua ativo no motor, sem ocupar espaço no menu.
@@ -2600,7 +2661,19 @@ with st.sidebar:
 # ==============================================================================
 # MÓDULO 1: IDENTIDADE VISUAL (WHITE LABEL)
 # ==============================================================================
-if modulo == "Painel geral":
+if modulo == "Preparação da unidade":
+    st.title(unidade_selecionada["nome"] if unidade_selecionada else "Preparação institucional")
+    if ambiente_selecionado:
+        dados=ambiente_selecionado["dados"] or {}
+        st.success("Ambiente independente provisionado automaticamente.")
+        st.caption("Revisão da preparação: "+str(ambiente_selecionado["revisao"]))
+        st.metric("Eventos de calendário",len(dados.get("calendario_df",[])))
+        st.info("Disponível nesta etapa: upload do calendário e cadastro de coordenadores. A grade, docentes, turmas, substituições e demais módulos possuem estrutura inicial vazia; a operação será liberada após integração entre unidades e autorização da licença.")
+        st.caption("Nenhum cadastro ou aula da unidade principal foi copiado.")
+    else:
+        st.info("Inicie a edição e use Administração / Unidades e coordenadores para cadastrar uma unidade.")
+
+elif modulo == "Painel geral":
     st.title("Visão geral")
     st.caption("Ambiente institucional conectado" if api_config() else "Ambiente temporário • não inserir dados pessoais reais.")
     c = st.columns(4)
@@ -2629,10 +2702,13 @@ elif modulo == "Unidades e coordenadores":
             inst=st.session_state["_workspace_loaded"]
             token=token_atual()
             admin=st.session_state.get("_papel_workspace")=="admin"
+            ambientes=api_request("/rest/v1/ambientes_unidades?select=unidade_id,origem,revisao&instituicao_id=eq."+inst,token=token) or []
+            provisionadas={a["unidade_id"]:a for a in ambientes}
             if unidades:
                 for u in unidades:
                     st.markdown("#### "+u["nome"])
                     st.caption(u["apelido"]+" • "+("Grade operacional atual" if u["situacao"]=="operacional" else "Planejada — sem grade própria ativada"))
+                    st.caption("Ambiente preparado automaticamente" if u["id"] in provisionadas else "Provisionamento não confirmado")
                     equipe=[c for c in coordenadores if c["unidade_id"]==u["id"]]
                     st.dataframe(pd.DataFrame([{"Coordenador":c["nome"],"Segmento":c["segmento"],"Turno":c["turno"],"Ativo":c["ativo"]} for c in equipe],columns=["Coordenador","Segmento","Turno","Ativo"]),hide_index=True,use_container_width=True)
                 if admin:
@@ -2679,7 +2755,7 @@ elif modulo == "Unidades e coordenadores":
                     with st.form("nova_unidade_planejada",clear_on_submit=True):
                         nome=st.text_input("Nome oficial",max_chars=180)
                         apelido=st.text_input("Nome abreviado",max_chars=80)
-                        st.caption("Somente cadastro. Ativação de grade e ampliação da licença são etapas separadas.")
+                        st.caption("O ambiente vazio será criado automaticamente. Ativação de grade e ampliação da licença são etapas separadas.")
                         if st.form_submit_button("Cadastrar unidade"):
                             if not nome.strip() or not apelido.strip():
                                 st.error("Preencha ambos os nomes.")
@@ -4151,12 +4227,21 @@ elif modulo == "Calendário acadêmico":
     if not unidades:
         st.info("Cadastre uma unidade em Administração / Unidades e coordenadores.")
     else:
-        ids=[u["id"] for u in unidades]
-        padrao=next((i for i,u in enumerate(unidades) if u["situacao"]=="operacional"),0)
-        uid=st.selectbox("Unidade do calendário",ids,index=padrao,format_func=lambda v:next(u["nome"] for u in unidades if u["id"]==v),key="cal_unidade")
-        unidade=next(u for u in unidades if u["id"]==uid)
-        periodo,eventos=calendario_da_unidade(unidade,st.session_state.periodo_letivo,st.session_state.calendario_df,st.session_state.calendarios_unidades)
-        chave=uid+"_"+str(st.session_state.get("_rev",0))+"_"+str(st.session_state.get("_cal_versao_local",0))
+        unidade=unidade_selecionada if api_config() else unidades[0]
+        if unidade is None:
+            st.warning("Selecione uma unidade antes de importar o calendário.")
+            st.stop()
+        uid=unidade["id"]
+        ambiente=ambiente_selecionado if api_config() else None
+        if unidade["situacao"]!="operacional":
+            dados=ambiente["dados"]
+            periodo=dict(dados.get("periodo_letivo",{"inicio":"","fim":""}))
+            eventos=pd.DataFrame(dados.get("calendario_df",[]),columns=SCHEMAS["calendario_df"])
+            rev_cal=ambiente["revisao"]
+        else:
+            periodo,eventos=calendario_da_unidade(unidade,st.session_state.periodo_letivo,st.session_state.calendario_df,st.session_state.calendarios_unidades)
+            rev_cal=st.session_state.get("_rev",0)
+        chave=uid+"_"+str(rev_cal)+"_"+str(st.session_state.get("_cal_versao_local",0))
         aviso=st.session_state.pop("_aviso_calendario",None)
         if aviso:
             st.success(aviso)
@@ -4203,7 +4288,7 @@ elif modulo == "Calendário acadêmico":
                     confirmou=st.checkbox("Conferi as datas e suspensões desta unidade.",key="cal_confirma_"+import_key)
                     if st.button("Confirmar importação",disabled=not confirmou or revisado.empty or not ini or not fim,key="cal_conf_import_"+import_key,type="primary"):
                         novos=pd.concat([eventos,revisado],ignore_index=True) if acao.startswith("Acrescentar") else revisado
-                        gravar_calendario_unidade(unidade,novo_periodo,novos)
+                        gravar_calendario_unidade(unidade,novo_periodo,novos,ambiente=ambiente)
             except Exception as e:
                 st.error("Não foi possível importar: "+str(e))
         if not eventos.empty:
@@ -4219,5 +4304,5 @@ elif modulo == "Calendário acadêmico":
         st.download_button("Exportar calendário desta unidade",gerar_excel_bytes({"Calendario":eventos,"Periodo":pd.DataFrame([periodo]),"Resumo":resumo}),file_name="calendario_"+uid+".xlsx",key="cal_export_"+chave)
 
 # Persiste alterações confirmadas pelos módulos, inclusive os que não chamam salvar_em_disco.
-if api_config() and st.session_state.get("_workspace_loaded"):
+if api_config() and st.session_state.get("_workspace_loaded") and not em_preparacao:
     salvar_em_disco()
