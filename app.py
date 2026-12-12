@@ -115,6 +115,8 @@ SCHEMAS = {
     "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
     "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
+    "disponibilidade_substituicoes_df": ["Professor","Dia","Inicio","Fim","Valido_De","Valido_Ate","Observacao"],
+    "substituicoes_df": ["ID","Data","Turma","Segmento","Turno","Sala","Horario","Disciplina","Titular","Substituto","Tipo","Minutos","Motivo","Status","Responsavel","Responsavel_ID","Criado_Em","Atualizado_Em","Atualizado_Por","Revisao_Grade"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "coordenacao_gerada_df": ["Professor","Dia","Inicio","Fim"],
     "aulas_fixadas_df": ["Turma","Disciplina","Professor","Dia","Horario"],
@@ -210,6 +212,9 @@ def serializar_estado_json():
         "coordenacao_gerada_df": st.session_state.coordenacao_gerada_df.to_dict(orient="records"),
         "aulas_fixadas_df": st.session_state.aulas_fixadas_df.to_dict(orient="records"),
     }
+    for k in ("disponibilidade_substituicoes_df","substituicoes_df"):
+        if not st.session_state[k].empty:
+            payload[k]=st.session_state[k].to_dict(orient="records")
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
 def restaurar_estado_json(json_str):
@@ -221,7 +226,7 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
-    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df"):
+    for opcional in ("disponibilidade_substituicoes_df","substituicoes_df","grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df"):
         if opcional not in data:
             st.session_state[opcional] = pd.DataFrame(columns=SCHEMAS[opcional])
     for key in SCHEMAS:
@@ -1529,6 +1534,90 @@ def conflito_eventos(e,f,intervalo):
         conflitos.append(("Público: "+", ".join(x+" "+t for t,x in sorted(publicos)),"Atendimentos simultâneos para a mesma série e turno de origem"))
     return conflitos
 
+def validar_disponibilidade_substituicoes(df,profs):
+    saida=[]
+    cadastrados=set(profs["Professor"])
+    for i,r in enumerate(df.to_dict("records"),1):
+        p=texto_celula(r.get("Professor"))
+        d=texto_celula(r.get("Dia"))
+        if p not in cadastrados or d not in DIAS_SEMANA:
+            raise ValueError(f"Linha {i}: informe professor cadastrado e dia válido.")
+        ler_intervalo(r.get("Inicio"),r.get("Fim"))
+        ini=texto_celula(r.get("Valido_De"))
+        fim=texto_celula(r.get("Valido_Ate"))
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",ini) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",fim):
+            raise ValueError(f"Linha {i}: informe validade inicial e final em AAAA-MM-DD.")
+        a,b=pd.Timestamp(ini),pd.Timestamp(fim)
+        if a>b:
+            raise ValueError(f"Linha {i}: validade final anterior à inicial.")
+        saida.append({k:texto_celula(r.get(k)) for k in SCHEMAS["disponibilidade_substituicoes_df"]})
+    return pd.DataFrame(saida,columns=SCHEMAS["disponibilidade_substituicoes_df"]).drop_duplicates().reset_index(drop=True)
+
+def candidatos_substituicao(data,aula,grade,profs,matriz,disponiveis,registros,eventos,bloqueios,intervalo):
+    data=pd.Timestamp(data).normalize()
+    if data.weekday()>=5 or aula["Dia"]!=DIAS_SEMANA[data.weekday()]:
+        raise ValueError("A data não corresponde ao dia da aula.")
+    a,b=ler_intervalo(*str(aula["Horario"]).split(" - ",1))
+    if len(nomes_docentes(aula["Professor"]))!=1:
+        raise ValueError("Aulas compartilhadas precisam de tratamento conjunto; não são substituídas por este módulo.")
+    titular=nomes_docentes(aula["Professor"])[0]
+    if grade.empty or len(grade[(grade.Turma==aula["Turma"])&(grade.Dia==aula["Dia"])&(grade.Horario==aula["Horario"])])!=1:
+        raise ValueError("Aula não identificada na grade oficial.")
+    ativos=[r for r in registros.to_dict("records") if texto_celula(r.get("Data"))==data.date().isoformat() and r.get("Status") in ("Confirmada","Realizada")]
+    if any(r["Turma"]==aula["Turma"] and intervals_overlap(a,b,*ler_intervalo(*str(r["Horario"]).split(" - ",1))) for r in ativos):
+        raise ValueError("Já existe substituição ativa para esta turma nesse horário.")
+    janelas=validar_disponibilidade_substituicoes(disponiveis,profs)
+    elegiveis=[]
+    for p in sorted(set(janelas["Professor"])):
+        if p==titular:
+            continue
+        j=janelas[(janelas.Professor==p)&(janelas.Dia==aula["Dia"])]
+        if not any(pd.Timestamp(r["Valido_De"])<=data<=pd.Timestamp(r["Valido_Ate"]) and (lambda x,y:x<=a<b<=y)(*ler_intervalo(r["Inicio"],r["Fim"])) for r in j.to_dict("records")):
+            continue
+        pr=profs[profs.Professor==p].iloc[0]
+        if booleano_celula(pr["Bloqueio_Manha" if aula["Turno"]=="Manhã" else "Bloqueio_Tarde"]):
+            continue
+        if any(r["Professor"]==p and r["Dia"]==aula["Dia"] and intervals_overlap(a,b,*ler_intervalo(r["Inicio"],r["Fim"])) for r in bloqueios.to_dict("records")):
+            continue
+        evento={"tipo":"Substituição","professores":{p},"dia":aula["Dia"],"a":a,"b":b,"turno":aula["Turno"],"unidade":"Grade regular","sala":None,"publico":set(),"antes":0,"depois":0,"rotulo":"Substituição"}
+        ocup=[e for e in eventos if e["dia"]==aula["Dia"] and p in e["professores"]]
+        if any(conflito_eventos(evento,e,intervalo) for e in ocup):
+            continue
+        extras=[]
+        indisponivel=False
+        for r in ativos:
+            if p not in (r["Substituto"],r["Titular"]):
+                continue
+            x,y=ler_intervalo(*str(r["Horario"]).split(" - ",1))
+            if r["Titular"]==p and intervals_overlap(a,b,x,y):
+                indisponivel=True
+                break
+            if r["Substituto"]==p:
+                extras.append(dict(evento,a=x,b=y,turno=r["Turno"]))
+        if indisponivel or any(conflito_eventos(evento,e,intervalo) for e in extras):
+            continue
+        carga=len({(e["a"],e["b"]) for e in ocup if e["tipo"]=="Regular"})+len(extras)
+        if carga+1>int(pr["Max_Aulas_Dia"]):
+            continue
+        mesma=any(r["Disciplina"]==aula["Disciplina"] and p in nomes_docentes(r["Professor"]) for r in matriz.to_dict("records"))
+        elegiveis.append({"Professor":p,"Experiência na matriz": "Mesma disciplina" if mesma else "Outra disciplina","Aulas no dia após substituição":carga+1})
+    return pd.DataFrame(elegiveis,columns=["Professor","Experiência na matriz","Aulas no dia após substituição"]).sort_values(["Experiência na matriz","Aulas no dia após substituição","Professor"]).reset_index(drop=True)
+
+def identidade_responsavel_substituicao():
+    u=st.session_state.get("_auth",{}).get("user",{})
+    uid=str(u.get("id","sessao-local"))
+    # E-mail da conta autenticada identifica o responsável; não é autorização por nome.
+    return str(u.get("email") or uid),uid
+
+def salvar_cadastro_substituicao(chave,df):
+    anterior=st.session_state[chave].copy()
+    st.session_state[chave]=df.reset_index(drop=True)
+    ok,msg=salvar_em_disco()
+    if not ok:
+        st.session_state[chave]=anterior
+        st.error(msg)
+    return ok
+
 def conflitos_integrados(grade,coord,ap,esc,externos,professores,turmas,bloqueios,intervalo):
     eventos,erros=eventos_compartilhados_integracao(grade,coord,ap,esc,externos,professores,turmas)
     for e in eventos:
@@ -2223,11 +2312,12 @@ with st.sidebar:
         "Cadastros":["Importação de cadastros","Calendário acadêmico","Turmas e salas físicas","Professores e carga horária","Distribuição docente","Regras e disponibilidade"],
         "Grade regular":["Análise da grade histórica","Aulas compartilhadas","Geração da grade regular","Fixação e movimentação de aulas","Proteção de turnos e turmas"],
         "Atividades e unidades":["Acompanhamentos pedagógicos","Escolinhas culturais e esportivas","Outras unidades"],
+        "Substituições":["Disponibilidade para substituições","Controle de substituições","Relatórios de substituições"],
         "Consultas e relatórios":["Consulta de horários","Diagnóstico de conflitos","Validação integrada","Impressão e relatórios"],
         "Administração":["Identidade visual","Histórico de versões"],
     }
     if not edicao_liberada:
-        permitidos={"Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios"}
+        permitidos={"Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios","Relatórios de substituições"}
         categorias={c:[m for m in itens if m in permitidos] for c,itens in categorias.items()}
         categorias={c:itens for c,itens in categorias.items() if itens}
     anterior=st.session_state.get("modulo_atual")
@@ -2521,6 +2611,131 @@ elif modulo == "Professores e carga horária":
 # ==============================================================================
 # MÓDULO 4: PLANTÕES PEDAGÓGICOS
 # ==============================================================================
+elif modulo == "Disponibilidade para substituições":
+    st.title("Disponibilidade para substituições")
+    st.caption("Disponibilidade expressamente declarada para cobrir ausências. Não altera os bloqueios ou a carga regular. Horário livre sozinho não significa disponibilidade.")
+    profs=st.session_state.professores_df
+    df=st.session_state.disponibilidade_substituicoes_df
+    editado=st.data_editor(df,num_rows="dynamic",hide_index=True,use_container_width=True,key="disp_sub_"+str(st.session_state.get("_rev",0)),column_config={
+        "Professor":st.column_config.SelectboxColumn(options=sorted(profs.Professor.tolist()),required=True),
+        "Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA,required=True),
+        "Inicio":st.column_config.TextColumn("Início (HH:MM)",required=True),
+        "Fim":st.column_config.TextColumn("Fim (HH:MM)",required=True),
+        "Valido_De":st.column_config.TextColumn("Válido de (AAAA-MM-DD)",required=True),
+        "Valido_Ate":st.column_config.TextColumn("Válido até (AAAA-MM-DD)",required=True)})
+    if st.button("Salvar disponibilidades de substituição",type="primary"):
+        try:
+            validado=validar_disponibilidade_substituicoes(editado,profs)
+            if salvar_cadastro_substituicao("disponibilidade_substituicoes_df",validado):
+                st.success("Disponibilidades gravadas.")
+                st.rerun()
+        except (ValueError,TypeError,KeyError) as e:
+            st.error(str(e))
+    st.download_button("Baixar disponibilidades",gerar_excel_bytes({"Disponibilidade":df}),file_name="disponibilidade_substituicoes.xlsx")
+
+elif modulo == "Controle de substituições":
+    st.title("Controle de substituições")
+    st.caption("Uma cobertura datada, sem alterar a grade semanal. O responsável é a conta autenticada que confirma o registro.")
+    st.warning("Nesta versão, a cobertura é da unidade atualmente cadastrada. Apenas compromissos aprovados e cadastrados são cruzados. Confira atividades pendentes, deslocamentos e a autorização pedagógica.")
+    grade=st.session_state.grade_gerada_df
+    registros=st.session_state.substituicoes_df
+    responsavel,uid=identidade_responsavel_substituicao()
+    if grade.empty:
+        st.info("Publique a grade regular antes de registrar substituições. Nenhuma cobertura será registrada sobre referência histórica ou prévia.")
+    else:
+        data=st.date_input("Data da ausência",value=pd.Timestamp.now(tz="America/Sao_Paulo").date(),key="sub_data")
+        dia=DIAS_SEMANA[data.weekday()] if data.weekday()<5 else ""
+        suspensas={pd.Timestamp(d).date() for d in datas_suspensas(st.session_state.calendario_df)}
+        if not dia or data in suspensas:
+            st.warning("Data sem aulas regulares conforme calendário cadastrado.")
+        else:
+            aulas=grade[grade.Dia==dia].reset_index(drop=True)
+            if not aulas.empty:
+                turma=st.selectbox("Turma",sorted(aulas.Turma.unique()),key="sub_turma")
+                aulas=aulas[aulas.Turma==turma].reset_index(drop=True)
+                j=st.selectbox("Aula a cobrir",list(aulas.index),format_func=lambda i:str(aulas.loc[i,"Horario"])+" | "+str(aulas.loc[i,"Disciplina"])+" | "+str(aulas.loc[i,"Professor"]),key="sub_aula")
+                aula=aulas.loc[j].to_dict()
+                try:
+                    eventos,erros=eventos_compartilhados_integracao(grade,pd.concat([st.session_state.coordenacao_df,st.session_state.coordenacao_gerada_df],ignore_index=True),st.session_state.plantoes_publicados_df,st.session_state.escolinhas_publicadas_df,st.session_state.compromissos_externos_df,st.session_state.professores_df.set_index("Professor"),st.session_state.turmas_df)
+                    if erros:
+                        st.error("Existem compromissos aprovados inválidos. Corrija-os antes de consultar substitutos.")
+                    else:
+                        candidatos=candidatos_substituicao(data,aula,grade,st.session_state.professores_df,st.session_state.matriz_df,st.session_state.disponibilidade_substituicoes_df,registros,eventos,st.session_state.disponibilidade_df,int(st.session_state.regras["intervalo_min"]))
+                        if candidatos.empty:
+                            st.info("Nenhum professor com disponibilidade declarada e sem conflito nos dados cadastrados. Não há cobertura automática.")
+                        else:
+                            st.dataframe(candidatos,hide_index=True,use_container_width=True)
+                            p=st.selectbox("Professor substituto",candidatos.Professor.tolist(),key="sub_prof")
+                            mesma=candidatos.loc[candidatos.Professor==p,"Experiência na matriz"].iloc[0]=="Mesma disciplina"
+                            tipo=st.radio("Tipo de cobertura",["Aula da disciplina","Atividade supervisionada"] if mesma else ["Atividade supervisionada"],key="sub_tipo")
+                            motivo=st.selectbox("Motivo administrativo",["Ausência","Licença","Formação","Compromisso institucional","Outro"],key="sub_motivo")
+                            st.caption("Não registre diagnóstico, CID ou informação médica. A atuação na matriz não comprova habilitação profissional.")
+                            confirmar=st.checkbox("Confirmei a disponibilidade com o professor, sua habilitação quando necessária e os demais compromissos.",key="sub_confirma_"+str(data)+"_"+turma+"_"+str(j)+"_"+p)
+                            if st.button("Confirmar substituição",disabled=not confirmar,type="primary"):
+                                a,b=ler_intervalo(*aula["Horario"].split(" - ",1))
+                                agora=pd.Timestamp.now(tz="UTC").isoformat()
+                                linha={"ID":str(uuid.uuid4()),"Data":data.isoformat(),"Turma":turma,"Segmento":aula["Segmento"],"Turno":aula["Turno"],"Sala":aula["Sala"],"Horario":aula["Horario"],"Disciplina":aula["Disciplina"],"Titular":aula["Professor"],"Substituto":p,"Tipo":tipo,"Minutos":b-a,"Motivo":motivo,"Status":"Confirmada","Responsavel":responsavel,"Responsavel_ID":uid,"Criado_Em":agora,"Atualizado_Em":agora,"Atualizado_Por":responsavel,"Revisao_Grade":st.session_state.get("_rev",0)}
+                                if salvar_cadastro_substituicao("substituicoes_df",pd.concat([registros,pd.DataFrame([linha])],ignore_index=True)):
+                                    st.session_state["_aviso_sub"]="Substituição confirmada. Grade regular preservada."
+                                    st.rerun()
+                except (ValueError,TypeError,KeyError) as e:
+                    st.warning(str(e))
+    if st.session_state.get("_aviso_sub"):
+        st.success(st.session_state.pop("_aviso_sub"))
+    st.subheader("Minhas substituições")
+    minhas=registros[registros.Responsavel_ID==uid]
+    if st.session_state.get("_papel_workspace")=="admin" and st.checkbox("Ver registros de todos os responsáveis",key="sub_todos"):
+        minhas=registros
+    st.dataframe(minhas.drop(columns=["Responsavel_ID"],errors="ignore"),hide_index=True,use_container_width=True)
+    abertas=minhas[minhas.Status=="Confirmada"]
+    if not abertas.empty:
+        escolhido=st.selectbox("Registro para atualizar",abertas.ID.tolist(),format_func=lambda id: " | ".join(str(abertas.loc[abertas.ID==id,k].iloc[0]) for k in ("Data","Turma","Horario","Substituto")),key="sub_registro")
+        op=st.radio("Atualizar situação",["Realizada","Cancelada"],key="sub_status")
+        if st.button("Confirmar atualização",key="sub_atualizar"):
+            linha=abertas[abertas.ID==escolhido].iloc[0]
+            if op=="Realizada" and pd.Timestamp(linha["Data"]).date()>pd.Timestamp.now(tz="America/Sao_Paulo").date():
+                st.error("Não marque como realizada uma cobertura futura.")
+            else:
+                novo=registros.copy()
+                filtro=novo.ID==escolhido
+                novo.loc[filtro,["Status","Atualizado_Em","Atualizado_Por"]]=[op,pd.Timestamp.now(tz="UTC").isoformat(),responsavel]
+                if salvar_cadastro_substituicao("substituicoes_df",novo):
+                    st.rerun()
+
+elif modulo == "Relatórios de substituições":
+    st.title("Relatórios de substituições")
+    st.caption("Relatório gerencial por responsável, período e situação. Tempos confirmados não equivalem a horas realizadas ou valores de folha de pagamento.")
+    df=st.session_state.substituicoes_df.copy()
+    nome,uid=identidade_responsavel_substituicao()
+    if st.session_state.get("_papel_workspace")!="admin":
+        df=df[df.Responsavel_ID==uid]
+    hoje=pd.Timestamp.now(tz="America/Sao_Paulo").date()
+    a,b=st.columns(2)
+    inicio=a.date_input("De",value=hoje.replace(day=1),key="sub_rel_de")
+    fim=b.date_input("Até",value=hoje,key="sub_rel_ate")
+    if inicio>fim:
+        st.error("Período inválido.")
+    else:
+        df=df[(df.Data.astype(str)>=inicio.isoformat())&(df.Data.astype(str)<=fim.isoformat())]
+        resp=st.selectbox("Responsável",["Todos"]+sorted(df.Responsavel.dropna().astype(str).unique()),key="sub_rel_resp")
+        if resp!="Todos":
+            df=df[df.Responsavel==resp]
+        turnos=st.multiselect("Turnos",["Manhã","Tarde"],default=["Manhã","Tarde"],key="sub_rel_turno")
+        df=df[df.Turno.isin(turnos)]
+        status=st.multiselect("Situação",["Confirmada","Realizada","Cancelada"],default=["Confirmada","Realizada","Cancelada"],key="sub_rel_status")
+        df=df[df.Status.isin(status)]
+        realizadas=df[df.Status=="Realizada"]
+        c=st.columns(3)
+        c[0].metric("Confirmadas",int((df.Status=="Confirmada").sum()))
+        c[1].metric("Realizadas",len(realizadas))
+        c[2].metric("Minutos realizados",int(pd.to_numeric(realizadas.Minutos,errors="coerce").fillna(0).sum()))
+        detalhe=df.drop(columns=["Responsavel_ID"],errors="ignore")
+        resumo=realizadas.groupby(["Substituto","Responsavel"],dropna=False).agg(Tempos=("ID","size"),Minutos=("Minutos","sum")).reset_index()
+        st.dataframe(detalhe,hide_index=True,use_container_width=True)
+        st.subheader("Coberturas realizadas por professor e responsável")
+        st.dataframe(resumo,hide_index=True,use_container_width=True)
+        st.download_button("Baixar relatório do período (Excel)",gerar_excel_bytes({"Substituicoes":detalhe,"Realizadas":resumo}),file_name=f"substituicoes_{inicio}_{fim}.xlsx")
+
 elif modulo == "Acompanhamentos pedagógicos":
     st.title("Acompanhamento pedagógico")
     st.caption("Módulo independente. Planeje os atendimentos em contraturno sem mover aulas regulares.")
@@ -2802,7 +3017,7 @@ elif modulo == "Regras e disponibilidade":
 
 elif modulo == "Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
-    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df","coordenacao_gerada_df","grade_protegida_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df")}
+    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df","coordenacao_gerada_df","grade_protegida_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","disponibilidade_substituicoes_df","substituicoes_df")}
     modelo = io.BytesIO()
     with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
         for k,v in chaves.items():
@@ -3515,7 +3730,7 @@ elif modulo == "Histórico de versões":
                         pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
                         if pendente:
                             st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
-                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df","disponibilidade_substituicoes_df","substituicoes_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
                         if not completa:
                             st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
                         confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
