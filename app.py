@@ -47,6 +47,82 @@ def ler_calendario_pdf(conteudo, ano):
     df = pd.DataFrame(registros, columns=SCHEMAS["calendario_df"]).drop_duplicates(subset=["Data","Evento"])
     return df, texto
 
+def data_calendario(valor):
+    if isinstance(valor,(datetime,pd.Timestamp)):
+        if pd.isna(valor):
+            raise ValueError("Data vazia.")
+        return pd.Timestamp(valor).date().isoformat()
+    raw=str(valor).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}",raw):
+        return datetime.strptime(raw,"%Y-%m-%d").date().isoformat()
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}",raw):
+        return datetime.strptime(raw,"%d/%m/%Y").date().isoformat()
+    raise ValueError("Use DD/MM/AAAA ou AAAA-MM-DD.")
+
+def validar_periodo_calendario(inicio,fim):
+    if not inicio and not fim:
+        return {"inicio":"","fim":""}
+    if not inicio or not fim:
+        raise ValueError("Informe o início e o fim do período.")
+    a,b=data_calendario(inicio),data_calendario(fim)
+    if a>b:
+        raise ValueError("O início deve anteceder o fim.")
+    if (pd.Timestamp(b)-pd.Timestamp(a)).days>366:
+        raise ValueError("Cadastre um período letivo de até um ano.")
+    return {"inicio":a,"fim":b}
+
+def validar_eventos_calendario(df):
+    saida=[]
+    for i,r in enumerate(df.to_dict("records"),1):
+        try:
+            d=data_calendario(r.get("Data"))
+            evento=texto_celula(r.get("Evento"))
+            susp=texto_celula(r.get("Suspender_Aulas")).casefold()
+            if not evento or len(evento)>300:
+                raise ValueError("Informe a descrição do evento (até 300 caracteres).")
+            if susp not in ("sim","true","1","yes","não","nao","false","0","no"):
+                raise ValueError("Indique Sim ou Não para suspensão de aulas.")
+            saida.append({"Data":d,"Evento":evento,"Suspender_Aulas":"Sim" if susp in ("sim","true","1","yes") else "Não"})
+        except (ValueError,TypeError) as e:
+            raise ValueError(f"Linha {i}: {e}") from e
+    return pd.DataFrame(saida,columns=SCHEMAS["calendario_df"]).drop_duplicates().sort_values(["Data","Evento"]).reset_index(drop=True)
+
+def calendario_da_unidade(unidade,periodo_principal,eventos_principais,calendarios):
+    if unidade.get("situacao")=="operacional":
+        return dict(periodo_principal),eventos_principais.copy()
+    cal=calendarios.get(unidade["id"],{})
+    return dict(cal.get("periodo",{"inicio":"","fim":""})),pd.DataFrame(cal.get("eventos",[]),columns=SCHEMAS["calendario_df"])
+
+def gravar_calendario_unidade(unidade,periodo,eventos):
+    periodo=validar_periodo_calendario(periodo.get("inicio"),periodo.get("fim"))
+    eventos=validar_eventos_calendario(eventos)
+    anterior=st.session_state.calendarios_unidades.copy()
+    periodo_ant=dict(st.session_state.periodo_letivo)
+    eventos_ant=st.session_state.calendario_df.copy()
+    if unidade["situacao"]=="operacional":
+        st.session_state.periodo_letivo=periodo
+        st.session_state.calendario_df=eventos
+    else:
+        novo=dict(anterior)
+        novo[unidade["id"]]={"periodo":periodo,"eventos":eventos.to_dict("records")}
+        st.session_state.calendarios_unidades=novo
+    ok,msg=salvar_em_disco()
+    if not ok:
+        st.session_state.calendarios_unidades=anterior
+        st.session_state.periodo_letivo=periodo_ant
+        st.session_state.calendario_df=eventos_ant
+        st.error(msg)
+    else:
+        st.session_state["_aviso_calendario"]="Calendário salvo: "+unidade["nome"]+". "+msg
+        st.rerun()
+
+def resumo_dias_calendario(periodo,eventos):
+    if not periodo.get("inicio") or not periodo.get("fim"):
+        return pd.DataFrame(columns=["Dia","Dias no período","Suspensões","Dias disponíveis"])
+    dias=pd.date_range(periodo["inicio"],periodo["fim"],freq="D")
+    susp=datas_suspensas(eventos)
+    return pd.DataFrame([{"Dia":nome,"Dias no período":sum(d.weekday()==i for d in dias),"Suspensões":sum(d.weekday()==i and d in susp for d in dias),"Dias disponíveis":sum(d.weekday()==i and d not in susp for d in dias)} for i,nome in enumerate(DIAS_SEMANA)])
+
 def datas_suspensas(df):
     datas = set()
     for _, r in df.iterrows():
@@ -170,6 +246,8 @@ def init_session_state():
         st.session_state.regras = {"coordenacao_min": 60, "intervalo_min": 90, "bloquear_extensao": False}
     if "periodo_letivo" not in st.session_state:
         st.session_state.periodo_letivo = {"inicio": "", "fim": ""}
+    if "calendarios_unidades" not in st.session_state:
+        st.session_state.calendarios_unidades = {}
     if "ultima_geracao" not in st.session_state:
         st.session_state.ultima_geracao = None
 
@@ -215,10 +293,24 @@ def serializar_estado_json():
     for k in ("disponibilidade_substituicoes_df","substituicoes_df"):
         if not st.session_state[k].empty:
             payload[k]=st.session_state[k].to_dict(orient="records")
+    if st.session_state.get("calendarios_unidades"):
+        payload["calendarios_unidades"]=st.session_state.calendarios_unidades
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
 def restaurar_estado_json(json_str):
     data = json.loads(json_str)
+    calendarios=data.get("calendarios_unidades",{})
+    if not isinstance(calendarios,dict):
+        raise ValueError("Calendários por unidade inválidos.")
+    for uid,cal in calendarios.items():
+        if not isinstance(uid,str) or str(uuid.UUID(uid))!=uid or not isinstance(cal,dict):
+            raise ValueError("Identificador de calendário inválido.")
+        periodo=cal.get("periodo",{})
+        if not isinstance(periodo,dict) or not isinstance(cal.get("eventos"),list):
+            raise ValueError("Estrutura do calendário inválida.")
+        validar_periodo_calendario(periodo.get("inicio",""),periodo.get("fim",""))
+        validar_eventos_calendario(pd.DataFrame(cal["eventos"],columns=SCHEMAS["calendario_df"]))
+    st.session_state.calendarios_unidades=calendarios
     if "brand" in data and isinstance(data["brand"], dict):
         b_data = dict(data["brand"])
         logo_b64 = b_data.pop("logo_b64", None)
@@ -2807,8 +2899,10 @@ elif modulo == "Controle de substituições":
         data=st.date_input("Data da ausência",value=pd.Timestamp.now(tz="America/Sao_Paulo").date(),key="sub_data")
         dia=DIAS_SEMANA[data.weekday()] if data.weekday()<5 else ""
         suspensas={pd.Timestamp(d).date() for d in datas_suspensas(st.session_state.calendario_df)}
-        if not dia or data in suspensas:
-            st.warning("Data sem aulas regulares conforme calendário cadastrado.")
+        periodo=st.session_state.periodo_letivo
+        fora_periodo=bool(periodo.get("inicio") and data.isoformat()<periodo["inicio"] or periodo.get("fim") and data.isoformat()>periodo["fim"])
+        if not dia or data in suspensas or fora_periodo:
+            st.warning("Data sem aulas regulares ou fora do período letivo conforme calendário cadastrado.")
         else:
             aulas=grade[grade.Dia==dia].reset_index(drop=True)
             if not aulas.empty:
@@ -3965,69 +4059,100 @@ elif modulo == "Impressão e relatórios":
 
 
 elif modulo == "Calendário acadêmico":
-    st.subheader("Calendário acadêmico institucional")
-    st.info("Cadastre ou importe datas sem aulas regulares. A geração prioriza dias com menos suspensões para disciplinas de uma aula semanal. Eventos não confirmados não devem ser marcados como suspensão.")
-    periodo = st.session_state.periodo_letivo
-    a, b = st.columns(2)
-    with a:
-        ini = st.date_input("Início do período", value=pd.to_datetime(periodo["inicio"]).date() if periodo.get("inicio") else None, key="cal_ini")
-    with b:
-        fim = st.date_input("Fim do período", value=pd.to_datetime(periodo["fim"]).date() if periodo.get("fim") else None, key="cal_fim")
-    if ini and fim and ini > fim:
-        st.error("A data inicial precisa anteceder a final.")
-    elif st.button("Salvar período", disabled=not (ini and fim and ini <= fim)):
-        st.session_state.periodo_letivo = {"inicio": ini.isoformat(), "fim": fim.isoformat()}
-        st.success("Período salvo nesta sessão.")
-    modelo = io.BytesIO()
-    with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
-        pd.DataFrame(columns=SCHEMAS["calendario_df"]).to_excel(writer, index=False, sheet_name="Calendario")
-    st.download_button("Baixar modelo Excel", modelo.getvalue(), "modelo_calendario.xlsx")
-    ano_pdf = st.number_input("Ano de referência do calendário", min_value=2000, max_value=2100, value=ini.year if ini else datetime.now().year + 1, step=1)
-    arquivo = st.file_uploader("Importar calendário (PDF, Excel ou CSV)", type=["pdf","xlsx","csv"], key="cal_import")
-    if arquivo:
-        try:
-            if arquivo.name.lower().endswith(".pdf"):
-                df_import, texto_pdf = ler_calendario_pdf(arquivo.getvalue(), ano_pdf)
-                st.warning("Extração preliminar de datas do texto. Confira todas as linhas, datas deslocadas e recessos marcados por cores. Nenhuma suspensão é ativada automaticamente.")
-                with st.expander("Texto extraído do PDF"):
-                    st.text(texto_pdf or "PDF sem texto selecionável.")
-                if df_import.empty:
-                    st.warning("Nenhuma data reconhecida. Use o cadastro manual; PDF digitalizado e cores ainda não são interpretados.")
-            else:
-                df_import = pd.read_excel(arquivo) if arquivo.name.lower().endswith(".xlsx") else pd.read_csv(arquivo, sep=None, engine="python")
-            if not set(SCHEMAS["calendario_df"]).issubset(df_import.columns):
-                st.error("Use as colunas Data, Evento e Suspender_Aulas (Sim/Não).")
-            else:
-                df_import = df_import[SCHEMAS["calendario_df"]].fillna("")
-                df_import["Data"] = df_import["Data"].map(lambda v: str(v)[:10] if isinstance(v, datetime) else str(v))
-                revisado = st.data_editor(df_import, hide_index=True, num_rows="dynamic", key="cal_previa", column_config={"Suspender_Aulas": st.column_config.SelectboxColumn("Suspender aulas?", options=["Sim","Não"])})
-                if st.button("Confirmar importação do calendário", disabled=revisado.empty):
-                    if any(pd.isna(pd.to_datetime(v, errors="coerce", dayfirst=True)) for v in revisado["Data"]):
-                        st.error("Revise as datas antes de confirmar.")
+    st.title("Calendário acadêmico por unidade")
+    st.caption("Cada unidade possui período letivo e eventos próprios. A Sede mantém o calendário já integrado ao motor; as demais unidades podem preparar seus calendários antes da ativação de suas grades.")
+    try:
+        unidades,_=consultar_cadastro_unidades()
+    except Exception:
+        unidades=[]
+        st.error("Não foi possível consultar as unidades.")
+    if not api_config():
+        unidades=[{"id":"local","nome":"Ambiente temporário","situacao":"operacional"}]
+    if not unidades:
+        st.info("Cadastre uma unidade em Administração / Unidades e coordenadores.")
+    else:
+        ids=[u["id"] for u in unidades]
+        padrao=next((i for i,u in enumerate(unidades) if u["situacao"]=="operacional"),0)
+        uid=st.selectbox("Unidade do calendário",ids,index=padrao,format_func=lambda v:next(u["nome"] for u in unidades if u["id"]==v),key="cal_unidade")
+        unidade=next(u for u in unidades if u["id"]==uid)
+        periodo,eventos=calendario_da_unidade(unidade,st.session_state.periodo_letivo,st.session_state.calendario_df,st.session_state.calendarios_unidades)
+        chave=uid+"_"+str(st.session_state.get("_rev",0))+"_"+str(st.session_state.get("_cal_versao_local",0))
+        aviso=st.session_state.pop("_aviso_calendario",None)
+        if aviso:
+            st.success(aviso)
+        if unidade["situacao"]!="operacional":
+            st.info("Calendário independente em preparação. A grade desta unidade ainda não está ativada; as datas não alteram os horários da Sede.")
+        st.subheader("Período letivo")
+        a,b=st.columns(2)
+        ini=a.date_input("Início",value=pd.Timestamp(periodo["inicio"]).date() if periodo.get("inicio") else None,key="cal_ini_"+chave)
+        fim=b.date_input("Fim",value=pd.Timestamp(periodo["fim"]).date() if periodo.get("fim") else None,key="cal_fim_"+chave)
+        novo_periodo={"inicio":ini.isoformat() if ini else "","fim":fim.isoformat() if fim else ""}
+        if st.button("Salvar período",key="cal_periodo_"+chave):
+            try:
+                st.session_state["_cal_versao_local"]=st.session_state.get("_cal_versao_local",0)+1
+                gravar_calendario_unidade(unidade,novo_periodo,eventos)
+            except (ValueError,TypeError) as e:
+                st.error(str(e))
+        st.subheader("Eventos e suspensões")
+        st.caption("Marque Sim somente quando não houver aulas regulares em toda a unidade naquela data. Eventos parciais por turno ou turma exigem conferência e não devem ser marcados como suspensão geral.")
+        edit=st.data_editor(eventos,num_rows="dynamic",hide_index=True,use_container_width=True,key="cal_editor_"+chave,
+            column_config={"Data":st.column_config.TextColumn("Data (DD/MM/AAAA ou AAAA-MM-DD)"),"Suspender_Aulas":st.column_config.SelectboxColumn("Suspender aulas?",options=["Sim","Não"])})
+        if st.button("Salvar eventos",key="cal_salvar_"+chave,type="primary"):
+            try:
+                st.session_state["_cal_versao_local"]=st.session_state.get("_cal_versao_local",0)+1
+                gravar_calendario_unidade(unidade,novo_periodo,edit)
+            except (ValueError,TypeError) as e:
+                st.error(str(e))
+        with st.expander("Adicionar intervalo de datas (recesso, férias ou evento)"):
+            with st.form("cal_intervalo_"+chave):
+                c,d=st.columns(2)
+                de=c.date_input("De",key="cal_de_"+chave)
+                ate=d.date_input("Até",key="cal_ate_"+chave)
+                evento=st.text_input("Evento",max_chars=300,key="cal_evento_"+chave)
+                susp=st.radio("Suspende aulas regulares em toda a unidade?",["Não","Sim"],key="cal_susp_"+chave)
+                if st.form_submit_button("Adicionar e salvar intervalo"):
+                    try:
+                        validar_periodo_calendario(de.isoformat(),ate.isoformat())
+                        registros=pd.DataFrame([{"Data":d.date().isoformat(),"Evento":evento,"Suspender_Aulas":susp} for d in pd.date_range(de,ate)])
+                        st.session_state["_cal_versao_local"]=st.session_state.get("_cal_versao_local",0)+1
+                        gravar_calendario_unidade(unidade,novo_periodo,pd.concat([edit,registros],ignore_index=True))
+                    except (ValueError,TypeError) as e:
+                        st.error(str(e))
+        with st.expander("Importar calendário"):
+            st.download_button("Baixar modelo Excel",gerar_excel_bytes({"Calendario":pd.DataFrame(columns=SCHEMAS["calendario_df"])}),file_name="modelo_calendario.xlsx",key="cal_modelo_"+chave)
+            ano_pdf=st.number_input("Ano de referência do PDF",min_value=2000,max_value=2100,value=ini.year if ini else datetime.now().year+1,step=1,key="cal_ano_"+chave)
+            arquivo=st.file_uploader("PDF, Excel ou CSV",type=["pdf","xlsx","csv"],key="cal_import_"+chave)
+            if arquivo:
+                try:
+                    if arquivo.name.lower().endswith(".pdf"):
+                        df_import,texto_pdf=ler_calendario_pdf(arquivo.getvalue(),ano_pdf)
+                        st.warning("Extração textual preliminar. Confira datas, intervalos, feriados e eventos indicados por cores. Nenhuma suspensão é presumida.")
+                        with st.expander("Texto extraído"):
+                            st.text(texto_pdf or "PDF sem texto selecionável.")
                     else:
-                        st.session_state.calendario_df = revisado.fillna("")
-                        st.session_state["cal_editor_versao"] = st.session_state.get("cal_editor_versao", 0) + 1
-                        st.success("Calendário importado. Baixe o backup.")
-        except Exception as exc:
-            st.error(f"Não foi possível ler o calendário: {exc}")
-    st.caption("PDF textual aceito. Recessos indicados apenas por cores e documentos digitalizados exigem conferência manual nesta versão.")
-    edit = st.data_editor(st.session_state.calendario_df, num_rows="dynamic", hide_index=True, key=f"cal_editor_{st.session_state.get('cal_editor_versao', 0)}",
-        column_config={"Data": st.column_config.TextColumn("Data (DD/MM/AAAA ou AAAA-MM-DD)"), "Suspender_Aulas": st.column_config.SelectboxColumn("Suspender aulas?", options=["Sim","Não"])})
-    if st.button("Salvar eventos"):
-        invalidas = [str(v) for v in edit["Data"] if pd.isna(pd.to_datetime(v, errors="coerce", dayfirst=True))]
-        if invalidas:
-            st.error("Revise as datas: " + ", ".join(invalidas))
-        else:
-            st.session_state.calendario_df = edit.fillna("")
-            st.success("Eventos salvos. Faça um backup para conservar os dados.")
-    periodo = st.session_state.periodo_letivo
-    if periodo.get("inicio") and periodo.get("fim"):
-        dias = pd.date_range(periodo["inicio"], periodo["fim"], freq="D")
-        susp = datas_suspensas(st.session_state.calendario_df)
-        resumo = pd.DataFrame([{"Dia": nome, "Dias no período": sum(d.weekday()==i for d in dias), "Suspensões": sum(d.weekday()==i and d in susp for d in dias), "Dias disponíveis": sum(d.weekday()==i and d not in susp for d in dias)} for i,nome in enumerate(DIAS_SEMANA)])
-        st.dataframe(resumo, hide_index=True)
-        st.bar_chart(resumo.set_index("Dia")["Dias disponíveis"])
-        st.caption("Projeção de segunda a sexta; sábados especiais e eventos sem suspensão não são contabilizados como aulas regulares.")
+                        df_import=pd.read_excel(arquivo) if arquivo.name.lower().endswith(".xlsx") else pd.read_csv(arquivo,sep=None,engine="python")
+                    if not set(SCHEMAS["calendario_df"]).issubset(df_import.columns):
+                        st.error("Use as colunas Data, Evento e Suspender_Aulas.")
+                    else:
+                        df_import=df_import[SCHEMAS["calendario_df"]].fillna("")
+                        df_import["Data"]=df_import["Data"].map(lambda v:v.date().isoformat() if isinstance(v,(datetime,pd.Timestamp)) else str(v))
+                        revisado=st.data_editor(df_import,hide_index=True,num_rows="dynamic",key="cal_previa_"+chave,column_config={"Suspender_Aulas":st.column_config.SelectboxColumn("Suspender aulas?",options=["Sim","Não"])})
+                        acao=st.radio("Como importar?",["Acrescentar aos eventos existentes","Substituir todos os eventos desta unidade"],key="cal_acao_"+chave)
+                        confirmou=st.checkbox("Conferi as datas e suspensões desta unidade.",key="cal_confirma_"+chave)
+                        if st.button("Confirmar importação",disabled=not confirmou or revisado.empty,key="cal_conf_import_"+chave):
+                            novos=pd.concat([edit,revisado],ignore_index=True) if acao.startswith("Acrescentar") else revisado
+                            st.session_state["_cal_versao_local"]=st.session_state.get("_cal_versao_local",0)+1
+                            gravar_calendario_unidade(unidade,novo_periodo,novos)
+                except Exception as e:
+                    st.error("Não foi possível importar: "+str(e))
+        resumo=resumo_dias_calendario(periodo,eventos)
+        if not resumo.empty:
+            st.subheader("Projeção de dias com aulas regulares")
+            st.metric("Dias úteis disponíveis",int(resumo["Dias disponíveis"].sum()))
+            st.dataframe(resumo,hide_index=True,use_container_width=True)
+            st.bar_chart(resumo.set_index("Dia")["Dias disponíveis"])
+            st.caption("Projeção de segunda a sexta dentro do período cadastrado. Não constitui validação legal dos dias letivos; sábados letivos e suspensões parciais não são contabilizados.")
+        st.download_button("Exportar calendário desta unidade",gerar_excel_bytes({"Calendario":eventos,"Periodo":pd.DataFrame([periodo]),"Resumo":resumo}),file_name="calendario_"+uid+".xlsx",key="cal_export_"+chave)
 
 # Persiste alterações confirmadas pelos módulos, inclusive os que não chamam salvar_em_disco.
 if api_config() and st.session_state.get("_workspace_loaded"):
