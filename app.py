@@ -382,6 +382,21 @@ def sugerir_docentes(nomes, cadastro):
         linhas.append({"Nome histórico":nome,"Sugestões":" | ".join(candidatos),"Critério":criterio,"Situação":"Conferência necessária"})
     return pd.DataFrame(linhas,columns=["Nome histórico","Sugestões","Critério","Situação"])
 
+def aplicar_conciliacao_grade(df, mapa):
+    previa = df.copy()
+    if previa.empty:
+        return previa
+    def docente_previa(r):
+        chave = "disciplina_turno:"+str(r["Disciplina"]).strip()+"|"+str(r["Turno"]).strip()
+        chave_segmento = chave+"|"+str(r["Segmento"]).strip()
+        if chave_segmento in mapa:
+            return mapa[chave_segmento]["destino"]
+        if chave in mapa:
+            return mapa[chave]["destino"]
+        return " / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(r["Professor"]).split("/"))
+    previa["Professor"] = previa.apply(docente_previa,axis=1)
+    return previa
+
 def diagnosticar_grade(df):
     registros = []
     grupos = {}
@@ -575,12 +590,14 @@ def validar_conflitos_plantoes(df_plantoes):
 def calcular_carga_total_professores():
     """Soma aulas regulares + plantões + escolinhas (em blocos de 50min equivalentes)."""
     profs = st.session_state.professores_df["Professor"].tolist()
-    resumo = {p: {"Regular": 0, "Plantoes": 0, "Escolinhas": 0} for p in profs}
+    resumo = {p: {"Regular": 0, "Compartilhadas": 0, "Plantoes": 0, "Escolinhas": 0} for p in profs}
 
     for _, r in st.session_state.matriz_df.iterrows():
         p = r["Professor"]
-        if p in resumo:
-            resumo[p]["Regular"] += int(r["Aulas_Semana"])
+        nomes = [n.strip() for n in str(p).split("/")]
+        for nome in set(nomes):
+            if nome in resumo:
+                resumo[nome]["Compartilhadas" if len(nomes)>1 else "Regular"] += int(r["Aulas_Semana"])
 
     for _, r in st.session_state.plantoes_df.iterrows():
         p = r["Professor"]
@@ -598,10 +615,11 @@ def calcular_carga_total_professores():
         total = vals["Regular"] + vals["Plantoes"] + vals["Escolinhas"]
         lista.append({
             "Professor": p,
-            "Aulas Regulares": vals["Regular"],
+            "Aulas Regulares (individuais)": vals["Regular"],
+            "Vínculos compartilhados (turma-tempos)": vals["Compartilhadas"],
             "Plantões": vals["Plantoes"],
             "Escolinhas (tempos)": vals["Escolinhas"],
-            "Carga Total Semanal": total
+            "Carga Parcial (sem compartilhadas)": total
         })
     return pd.DataFrame(lista)
 
@@ -629,6 +647,8 @@ def gerar_grade_ortools():
         return None, "Existem turmas ou professores duplicados."
     if not set(matriz_df["Turma"]).issubset(set(turmas_df["Turma"])):
         return None, "A matriz contém turmas não cadastradas."
+    if matriz_df["Professor"].astype(str).str.contains("/",regex=False).any():
+        return None, "A matriz contém aulas compartilhadas. A geração oficial fica bloqueada até que o motor modele os agrupamentos e disponibilidades individuais, sem separar ou duplicar as aulas."
     if not set(matriz_df["Professor"]).issubset(set(profs_df.index)):
         return None, "A matriz contém professores não cadastrados."
     if not set(turmas_df["Segmento"]).issubset(horarios_configurados()):
@@ -1209,6 +1229,7 @@ elif modulo == "Professores e carga horária":
 
     with tab_carga:
         df_carga = calcular_carga_total_professores()
+        st.caption("Vínculos compartilhados são exibidos separadamente e não somados à carga parcial: o total real depende dos agrupamentos e horários. Consulte a carga observada na análise histórica.")
         st.dataframe(df_carga, use_container_width=True, hide_index=True)
         ec1, ec2 = st.columns(2)
         with ec1:
@@ -1477,16 +1498,7 @@ elif modulo == "Análise da grade histórica":
         sugestoes = sugerir_docentes(carga["Professor"],cad)
         sugestoes["Destino registrado"] = sugestoes["Nome histórico"].map(lambda n:mapa.get(n,{}).get("destino",""))
         sugestoes["Situação"] = sugestoes["Nome histórico"].map(lambda n: ("Registrado — "+mapa[n]["tipo"] if mapa[n]["destino"] in cad else "Registrado — falta cadastro individual") if n in mapa else "Conferência necessária")
-        previa = hist.copy()
-        def docente_previa(r):
-            chave = "disciplina_turno:"+str(r["Disciplina"]).strip()+"|"+str(r["Turno"]).strip()
-            chave_segmento = chave+"|"+str(r["Segmento"]).strip()
-            if chave_segmento in mapa:
-                return mapa[chave_segmento]["destino"]
-            if chave in mapa:
-                return mapa[chave]["destino"]
-            return " / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(r["Professor"]).split("/"))
-        previa["Professor"] = previa.apply(docente_previa,axis=1)
+        previa = aplicar_conciliacao_grade(hist,mapa)
         regras_turno = pd.DataFrame([{"Disciplina":partes[0],"Turno":partes[1],"Segmento":partes[2] if len(partes)>2 else "Todos","Professor":v["destino"]} for k,v in mapa.items() if k.startswith("disciplina_turno:") and "|" in k for partes in [k.split(":",1)[1].split("|",2)]],columns=["Disciplina","Turno","Segmento","Professor"])
         matriz_previa = previa.groupby(["Turma","Disciplina","Professor"],dropna=False).size().reset_index(name="Aulas_Semana")
         def situacao_previa(p):
@@ -1515,8 +1527,11 @@ elif modulo == "Análise da grade histórica":
 elif modulo == "Diagnóstico de conflitos":
     st.title("Diagnóstico de conflitos")
     st.caption("Consulta não destrutiva por sobreposição real de minutos. Analisa uma grade regular por vez, sem misturar períodos.")
-    origem = st.radio("Origem",["Grade histórica","Grade gerada"],horizontal=True,key="diag_origem")
-    df = st.session_state.grade_historica_df if origem=="Grade histórica" else st.session_state.grade_gerada_df
+    origem = st.radio("Origem",["Grade histórica","Referência atualizada","Grade gerada"],horizontal=True,key="diag_origem")
+    df = st.session_state.grade_gerada_df if origem=="Grade gerada" else st.session_state.grade_historica_df
+    if origem=="Referência atualizada":
+        df = aplicar_conciliacao_grade(df,st.session_state.conciliacao_docentes)
+        st.warning("Simulação das novas atribuições nos horários históricos, não uma grade nova validada.")
     if df.empty:
         st.info("Nenhuma aula disponível nesta fonte.")
     else:
@@ -1541,13 +1556,15 @@ elif modulo == "Geração da grade regular":
 
     st.markdown("#### 1. Matriz de Aulas por Turma e Professor")
     st.caption("Adicione ou edite as disciplinas e a quantidade de aulas semanais de cada turma.")
+    if st.session_state.matriz_df["Professor"].astype(str).str.contains("/",regex=False).any():
+        st.info("Matriz de referência com aulas compartilhadas. As duplas são preservadas; a geração oficial ainda não está habilitada para esses agrupamentos.")
     matriz_editada = st.data_editor(
         st.session_state.matriz_df,
         num_rows="dynamic",
         use_container_width=True,
         column_config={
             "Turma": st.column_config.SelectboxColumn("Turma", options=st.session_state.turmas_df["Turma"].tolist(), required=True),
-            "Professor": st.column_config.SelectboxColumn("Professor", options=st.session_state.professores_df["Professor"].tolist(), required=True),
+            "Professor": st.column_config.SelectboxColumn("Professor", options=sorted(set(st.session_state.professores_df["Professor"].dropna().astype(str)) | set(st.session_state.matriz_df["Professor"].dropna().astype(str))), required=True),
             "Aulas_Semana": st.column_config.NumberColumn("Aulas/Semana", min_value=1, max_value=10, step=1, required=True),
         }
     )
