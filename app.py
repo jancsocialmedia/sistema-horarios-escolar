@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import time
 import uuid
+import hashlib
 from datetime import datetime
 
 # ==============================================================================
@@ -471,6 +472,123 @@ def entrar_workspace():
     except Exception:
         st.error("Não foi possível carregar a instituição com segurança. Tente sair e entrar novamente.")
         st.stop()
+
+# Uma prévia por usuário, instituição e módulo. Nunca integra a grade oficial
+# ou a revisão principal até que o usuário confirme a publicação.
+def hash_estado_previa(snapshot):
+    def canonico(v):
+        if isinstance(v,dict):
+            return {k:canonico(x) for k,x in v.items()}
+        if isinstance(v,list):
+            return [canonico(x) for x in v]
+        if isinstance(v,float) and v.is_integer():
+            return int(v)
+        return v
+    dados=canonico(json.loads(snapshot,parse_constant=lambda _:None))
+    return hashlib.sha256(json.dumps(dados,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")).hexdigest()
+
+def quadro_previa(df):
+    return json.loads(df.to_json(orient="split",index=False,force_ascii=False,date_format="iso"))
+
+def restaurar_quadro_previa(quadro):
+    return pd.DataFrame(quadro["data"],columns=quadro["columns"])
+
+def filtro_previa(modulo):
+    inst=str(uuid.UUID(st.session_state["_workspace_loaded"]))
+    uid=str(uuid.UUID(st.session_state["_auth"]["user"]["id"]))
+    if modulo not in ("regular","acompanhamento"):
+        raise ValueError("Módulo inválido.")
+    return "instituicao_id=eq."+inst+"&usuario_id=eq."+uid+"&modulo=eq."+modulo
+
+def chave_previa(modulo):
+    return "_previa_grade" if modulo=="regular" else "_previa_ap"
+
+def salvar_previa(modulo,previa):
+    previa["hash_base"]=hash_estado_previa(serializar_estado_json())
+    previa["rev"]=int(st.session_state.get("_rev",0) or 0)
+    previa["geracao_id"]=str(uuid.uuid4())
+    previa["persistida"]=False
+    st.session_state[chave_previa(modulo)]=previa
+    st.session_state["_buscou_previa_"+modulo]=True
+    if not api_config():
+        return False,"Prévia disponível apenas nesta sessão. Baixe o Excel antes de sair."
+    try:
+        if previa["rev"]<=0 or hash_estado_previa(st.session_state.get("_saved_state","{}"))!=previa["hash_base"]:
+            return False,"Salve os cadastros antes de calcular uma prévia permanente. Esta proposta ficou apenas na sessão."
+        campos=("grade","coord","diff") if modulo=="regular" else ("df",)
+        conteudo={k:quadro_previa(previa[k]) for k in campos}
+        for k in ("modo","iguais","msg","salas"):
+            if k in previa:
+                conteudo[k]=previa[k]
+        corpo={"instituicao_id":st.session_state["_workspace_loaded"],"usuario_id":st.session_state["_auth"]["user"]["id"],"modulo":modulo,"geracao_id":previa["geracao_id"],"revisao_base":previa["rev"],"hash_base":previa["hash_base"],"conteudo":conteudo}
+        linhas=api_request("/rest/v1/previas_calculo?on_conflict=instituicao_id,usuario_id,modulo","POST",corpo,token_atual(),"resolution=merge-duplicates,return=representation")
+        if not linhas or linhas[0]["geracao_id"]!=previa["geracao_id"]:
+            raise RuntimeError("Gravação não confirmada")
+        previa["persistida"]=True
+        previa["atualizado_em"]=linhas[0]["atualizado_em"]
+        return True,"Prévia salva no banco privado. Você pode fechar o navegador e recuperá-la."
+    except Exception:
+        return False,"Não foi possível confirmar o rascunho no banco. Baixe o Excel antes de sair. Confira a conexão e a revisão dos cadastros."
+
+def recuperar_previa(modulo,forcar=False):
+    chave=chave_previa(modulo)
+    if not api_config() or (not forcar and st.session_state.get("_buscou_previa_"+modulo)):
+        return st.session_state.get(chave)
+    try:
+        linhas=api_request("/rest/v1/previas_calculo?select=*&"+filtro_previa(modulo),token=token_atual()) or []
+        if linhas:
+            r=linhas[0]
+            p=dict(r["conteudo"])
+            for k in (("grade","coord","diff") if modulo=="regular" else ("df",)):
+                p[k]=restaurar_quadro_previa(p[k])
+            p.update(hash_base=r["hash_base"],rev=r["revisao_base"],geracao_id=r["geracao_id"],persistida=True,atualizado_em=r["atualizado_em"])
+            st.session_state[chave]=p
+        elif forcar:
+            st.session_state.pop(chave,None)
+        st.session_state["_buscou_previa_"+modulo]=True
+    except Exception:
+        st.warning("Não foi possível recuperar a prévia salva. Use Atualizar rascunho para tentar novamente.")
+    return st.session_state.get(chave)
+
+def previa_compativel(previa,snapshot,revisao):
+    return bool(previa and previa.get("rev")==revisao and previa.get("hash_base")==hash_estado_previa(snapshot))
+
+def previa_publicavel(previa):
+    if not previa_compativel(previa,serializar_estado_json(),int(st.session_state.get("_rev",0) or 0)):
+        return False,"Os cadastros foram alterados. Calcule uma nova proposta."
+    if not api_config():
+        return True,""
+    try:
+        linhas=api_request("/rest/v1/instituicao_estado?select=revisao&instituicao_id=eq."+st.session_state["_workspace_loaded"],token=token_atual()) or []
+        if len(linhas)!=1 or linhas[0]["revisao"]!=previa["rev"]:
+            return False,"A revisão do banco mudou. Entre novamente na instituição e recalcule."
+        if previa.get("persistida"):
+            atual=api_request("/rest/v1/previas_calculo?select=geracao_id&"+filtro_previa("regular" if "grade" in previa else "acompanhamento"),token=token_atual()) or []
+            if len(atual)!=1 or atual[0]["geracao_id"]!=previa["geracao_id"]:
+                return False,"A prévia foi substituída ou descartada em outra sessão. Atualize o rascunho."
+        return True,""
+    except Exception:
+        return False,"Não foi possível verificar a revisão e a prévia no banco. Nada foi publicado."
+
+def descartar_previa(modulo,previa):
+    try:
+        if previa.get("persistida") and api_config():
+            gid=str(uuid.UUID(previa["geracao_id"]))
+            linhas=api_request("/rest/v1/previas_calculo?"+filtro_previa(modulo)+"&geracao_id=eq."+gid,"DELETE",token=token_atual(),prefer="return=representation")
+            if not linhas:
+                return False
+        st.session_state.pop(chave_previa(modulo),None)
+        st.session_state["_buscou_previa_"+modulo]=False
+        return True
+    except Exception:
+        return False
+
+def status_previa(previa):
+    if previa.get("persistida"):
+        hora=pd.Timestamp(previa["atualizado_em"]).tz_convert("America/Sao_Paulo").strftime("%d/%m/%Y às %H:%M")
+        st.success("Rascunho salvo no banco privado em "+hora+".")
+    else:
+        st.warning("Rascunho somente nesta sessão. Baixe uma cópia antes de fechar.")
 
 def salvar_em_disco():
     if not api_config():
@@ -2322,40 +2440,63 @@ elif modulo == "Acompanhamentos pedagógicos":
     intervalo=int(st.session_state.regras["intervalo_min"])
     ref_salas=sorted({texto_celula(x) for x in df.get("Sala",[]) if texto_celula(x)})
     todas_salas=sorted(set(turmas["Sala"].dropna().astype(str)) | set(ref_salas))
-    salas=st.multiselect("Salas autorizadas para o cálculo",todas_salas,default=ref_salas,key="ap_salas")
+    recuperada=recuperar_previa("acompanhamento")
+    if api_config() and st.button("Atualizar rascunho salvo",key="atualizar_previa_ap"):
+        recuperada=recuperar_previa("acompanhamento",forcar=True)
+    padrao_salas=[x for x in recuperada.get("salas",[]) if x in todas_salas] if recuperada else ref_salas
+    salas=st.multiselect("Salas autorizadas para o cálculo",todas_salas,default=padrao_salas,key="ap_salas")
     st.caption("Confira as salas selecionadas. A ocupação da grade regular é respeitada. Salve as alterações no rascunho antes de calcular.")
     if st.button("Calcular acompanhamentos",type="primary",disabled=not salas or base.empty):
-        st.session_state.pop("_previa_ap",None)
         with st.spinner("Calculando apenas os acompanhamentos..."):
             try:
                 proposta,msg=gerar_acompanhamentos(df,base,coord,esc,ext,profs,turmas,bloq,salas,intervalo)
                 if proposta is None:
                     st.error(msg)
                 else:
-                    st.session_state["_previa_ap"]={"df":proposta,"base":serializar_estado_json(),"msg":msg,"salas":list(salas)}
+                    ok_r,msg_r=salvar_previa("acompanhamento",{"df":proposta,"msg":msg,"salas":list(salas)})
+                    if not ok_r:
+                        st.warning(msg_r)
             except (ValueError,TypeError,KeyError) as e:
                 st.error(str(e))
     previa=st.session_state.get("_previa_ap")
-    if previa and (previa["base"]!=serializar_estado_json() or previa["salas"]!=list(salas)):
-        st.session_state.pop("_previa_ap",None)
-        st.warning("Prévia desatualizada. Calcule novamente.")
+    if previa and not previa_compativel(previa,serializar_estado_json(),int(st.session_state.get("_rev",0) or 0)):
+        status_previa(previa)
+        st.warning("Prévia anterior preservada, mas os cadastros mudaram. Recalcule para aprovar.")
+        st.download_button("Baixar proposta anterior",gerar_excel_bytes({"Proposta":previa["df"]}),file_name="acompanhamentos_previa_anterior.xlsx")
+        if st.button("Descartar proposta anterior"):
+            if descartar_previa("acompanhamento",previa):
+                st.rerun()
+            else:
+                st.error("Descarte não confirmado.")
         previa=None
     if previa:
+        status_previa(previa)
+        st.caption("Salas utilizadas no cálculo: "+", ".join(previa.get("salas",[])))
         st.success(previa["msg"])
         st.dataframe(previa["df"],hide_index=True,use_container_width=True)
         st.download_button("Baixar proposta de acompanhamentos",gerar_excel_bytes({"Proposta":previa["df"]}),file_name="acompanhamentos_previa.xlsx")
-        confirmar=st.checkbox("Revisei os professores, as salas e os atendimentos.",key="ap_aprovar_"+str(id(previa)))
+        confirmar=st.checkbox("Revisei os professores, as salas e os atendimentos.",key="ap_aprovar_"+str(previa.get("geracao_id",id(previa))))
         if st.button("Aprovar acompanhamentos",disabled=sem_grade or not confirmar):
+            autorizada,motivo=previa_publicavel(previa)
+            if not autorizada:
+                st.error(motivo)
+                st.stop()
             anteriores=(st.session_state.plantoes_df,st.session_state.plantoes_publicados_df)
             st.session_state.plantoes_df=previa["df"].copy()
             st.session_state.plantoes_publicados_df=previa["df"].copy()
             ok,msg=salvar_em_disco()
             if ok:
-                st.session_state.pop("_previa_ap",None)
+                if not descartar_previa("acompanhamento",previa):
+                    st.warning("Horário publicado, mas o rascunho não foi removido.")
                 st.success(msg)
                 st.rerun()
             else:
                 st.session_state.plantoes_df,st.session_state.plantoes_publicados_df=anteriores
+        if st.button("Descartar proposta de acompanhamento"):
+            if descartar_previa("acompanhamento",previa):
+                st.rerun()
+            else:
+                st.error("Descarte não confirmado.")
     if not oficiais.empty:
         st.markdown("#### Horário de acompanhamento aprovado")
         st.dataframe(oficiais,hide_index=True,use_container_width=True)
@@ -2883,7 +3024,11 @@ elif modulo == "Geração da grade regular":
     st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais e {len(st.session_state.grade_protegida_df)} aulas protegidas por escopo. Todas são obrigatórias.")
     st.info("Somente acompanhamentos e escolinhas aprovados, e compromissos externos cadastrados, bloqueiam a grade regular. Cadastros de referência não são bloqueios.")
     modos = ["Nova geração","Preservar grade oficial","Preservar referência histórica atualizada"]
-    modo = st.radio("Estratégia",modos,index=1 if not st.session_state.grade_gerada_df.empty else 2,horizontal=False,key="estrategia_geracao")
+    recuperada=recuperar_previa("regular")
+    if api_config() and st.button("Atualizar rascunho salvo",key="atualizar_previa_regular"):
+        recuperada=recuperar_previa("regular",forcar=True)
+    modo_padrao=recuperada.get("modo") if recuperada else None
+    modo = st.radio("Estratégia",modos,index=modos.index(modo_padrao) if modo_padrao in modos else (1 if not st.session_state.grade_gerada_df.empty else 2),horizontal=False,key="estrategia_geracao")
     referencia = None
     if modo=="Preservar grade oficial":
         referencia = st.session_state.grade_gerada_df.copy()
@@ -2897,7 +3042,6 @@ elif modulo == "Geração da grade regular":
     limite_calculo=st.selectbox("Tempo máximo de cálculo (segundos)",[30,60,90,120,180],index=2,key="limite_calculo_grade")
     st.caption("O limite é de busca matemática. Uma solução viável pode ser retornada antes do limite; o tempo de preparação e auditoria é adicional.")
     if st.button("Calcular prévia",type="primary",disabled=sem_ref):
-        st.session_state.pop("_previa_grade",None)
         st.session_state.pop("_coord_resultado_temporario",None)
         with st.spinner("Calculando uma proposta de grade..."):
             base_snapshot = serializar_estado_json()
@@ -2906,7 +3050,9 @@ elif modulo == "Geração da grade regular":
                 base_comparacao = referencia if referencia is not None else st.session_state.grade_gerada_df
                 try:
                     diff,iguais = comparar_grades(base_comparacao,df_res)
-                    st.session_state["_previa_grade"] = {"grade":df_res,"coord":st.session_state.pop("_coord_resultado_temporario"),"snapshot":base_snapshot,"rev":st.session_state.get("_rev"),"modo":modo,"diff":diff,"iguais":iguais,"msg":msg}
+                    ok_r,msg_r=salvar_previa("regular",{"grade":df_res,"coord":st.session_state.pop("_coord_resultado_temporario"),"modo":modo,"diff":diff,"iguais":iguais,"msg":msg})
+                    if not ok_r:
+                        st.warning(msg_r)
                 except ValueError as e:
                     st.session_state.pop("_coord_resultado_temporario",None)
                     st.error(str(e))
@@ -2914,12 +3060,20 @@ elif modulo == "Geração da grade regular":
                 st.error(msg)
     previa = st.session_state.get("_previa_grade")
     if previa is not None:
-        obsoleta = previa["snapshot"]!=serializar_estado_json() or previa["rev"]!=st.session_state.get("_rev") or previa["modo"]!=modo
+        obsoleta = not previa_compativel(previa,serializar_estado_json(),int(st.session_state.get("_rev",0) or 0))
         if obsoleta:
-            st.warning("A prévia ficou desatualizada após alterações ou troca da estratégia. Calcule novamente.")
-            st.session_state.pop("_previa_grade",None)
+            status_previa(previa)
+            st.warning("A prévia foi preservada, mas os cadastros mudaram desde o cálculo. Não pode ser publicada sem recalcular.")
+            st.download_button("Baixar prévia anterior",gerar_excel_bytes({"Previa":previa["grade"],"Alteracoes":previa["diff"],"Coordenacao":previa["coord"]}),file_name="previa_grade_anterior.xlsx")
+            if st.button("Descartar prévia anterior"):
+                if descartar_previa("regular",previa):
+                    st.rerun()
+                else:
+                    st.error("Descarte não confirmado. Atualize o rascunho.")
         else:
             st.subheader("Prévia — ainda não publicada")
+            status_previa(previa)
+            st.caption("Estratégia utilizada no cálculo: "+str(previa["modo"]))
             st.info(previa["msg"])
             st.caption("A auditoria pós-cálculo verifica cobertura, carga curricular, fixações, sincronização, salas, docentes, coordenação e bloqueios cadastrados. Não substitui a validação pedagógica de dados pendentes.")
             diff = previa["diff"]
@@ -2934,22 +3088,29 @@ elif modulo == "Geração da grade regular":
                 st.dataframe(previa["grade"],hide_index=True,use_container_width=True)
                 st.dataframe(previa["coord"],hide_index=True,use_container_width=True)
             st.download_button("Baixar prévia e comparação",gerar_excel_bytes({"Previa":previa["grade"],"Alteracoes":diff,"Coordenacao":previa["coord"]}),file_name="previa_grade.xlsx")
-            confirmar = st.checkbox("Confirmo que revisei esta prévia e desejo publicá-la.",key="aprovar_previa_"+str(st.session_state.get("_rev",0))+"_"+str(id(previa)))
+            confirmar = st.checkbox("Confirmo que revisei esta prévia e desejo publicá-la.",key="aprovar_previa_"+str(previa.get("geracao_id",id(previa))))
             if st.button("Publicar grade revisada",type="primary",disabled=not confirmar):
+                autorizada,motivo=previa_publicavel(previa)
+                if not autorizada:
+                    st.error(motivo)
+                    st.stop()
                 anteriores = (st.session_state.grade_gerada_df.copy(),st.session_state.coordenacao_gerada_df.copy(),st.session_state.ultima_geracao)
                 st.session_state.grade_gerada_df = previa["grade"].copy()
                 st.session_state.coordenacao_gerada_df = previa["coord"].copy()
                 st.session_state.ultima_geracao = datetime.now().strftime("%d/%m/%Y às %H:%M:%S")
                 ok,msg_s = salvar_em_disco()
                 if ok:
-                    st.session_state.pop("_previa_grade",None)
+                    if not descartar_previa("regular",previa):
+                        st.warning("Grade publicada, mas o rascunho não foi removido. Ele não poderá ser republicado sem uma nova revisão.")
                     st.success("Grade publicada. "+msg_s)
                 else:
                     st.session_state.grade_gerada_df,st.session_state.coordenacao_gerada_df,st.session_state.ultima_geracao = anteriores
                     st.error("Nova grade não gravada. Grade anterior preservada.")
             if st.button("Descartar prévia"):
-                st.session_state.pop("_previa_grade",None)
-                st.rerun()
+                if descartar_previa("regular",previa):
+                    st.rerun()
+                else:
+                    st.error("Descarte não confirmado. Atualize o rascunho.")
 
     if not st.session_state.grade_gerada_df.empty:
         st.markdown(f"#### 📅 Grade Oficial Ativa (Gerada em: {st.session_state.ultima_geracao})")
