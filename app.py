@@ -220,6 +220,30 @@ SCHEMAS = {
 def horarios_configurados():
     return st.session_state.get("horarios_segmentos", SLOTS_DEFINICAO)
 
+def montar_tempos_aula(inicio,duracao,quantidade,pausas=None):
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",str(inicio)):
+        raise ValueError("Informe o início em HH:MM.")
+    if not 1<=int(duracao)<=180 or int(duracao)!=duracao or not 1<=int(quantidade)<=12 or int(quantidade)!=quantidade:
+        raise ValueError("Duração ou quantidade de aulas inválida.")
+    pausas=pausas or {}
+    if any(not isinstance(k,int) or not 1<=k<quantidade or not isinstance(v,int) or not 0<=v<=180 for k,v in pausas.items()):
+        raise ValueError("Intervalo inválido.")
+    pos=time_to_min(inicio)
+    tempos=[]
+    def hhmm(v):
+        return f"{v//60:02d}:{v%60:02d}"
+    for n in range(1,int(quantidade)+1):
+        fim=pos+int(duracao)
+        if fim>=1440:
+            raise ValueError("Os tempos ultrapassam o fim do dia.")
+        tempos.append({"aula":f"{n}ª Aula","inicio":hhmm(pos),"fim":hhmm(fim)})
+        pos=fim+pausas.get(n,0)
+    return tempos
+
+def redimensionar_tempos_aula(tempos,duracao):
+    pausas={i:time_to_min(b["inicio"])-time_to_min(a["fim"]) for i,(a,b) in enumerate(zip(tempos,tempos[1:]),1)}
+    return montar_tempos_aula(tempos[0]["inicio"],duracao,len(tempos),pausas)
+
 def validar_horarios_segmentos(config):
     if set(config) != set(SLOTS_DEFINICAO):
         raise ValueError("Segmentos incompatíveis.")
@@ -2595,7 +2619,7 @@ with st.sidebar:
     if em_preparacao:
         categorias={"Início":["Preparação da unidade"]}
         if edicao_liberada and unidade_selecionada:
-            categorias["Cadastros"]=["Calendário acadêmico","Cadastro institucional de docentes"]
+            categorias["Cadastros"]=["Calendário acadêmico","Horários e duração das aulas","Cadastro institucional de docentes"]
         if edicao_liberada and st.session_state.get("_papel_workspace")=="admin":
             categorias["Administração"]=["Unidades e coordenadores"]
     anterior=st.session_state.get("modulo_atual")
@@ -2685,7 +2709,7 @@ if modulo == "Preparação da unidade":
         st.success("Ambiente independente provisionado automaticamente.")
         st.caption("Revisão da preparação: "+str(ambiente_selecionado["revisao"]))
         st.metric("Eventos de calendário",len(dados.get("calendario_df",[])))
-        st.info("Disponível nesta etapa: upload do calendário, cadastro de coordenadores e vinculação de docentes do cadastro institucional. Turmas, grades e substituições ainda aguardam integração e ativação da licença.")
+        st.info("Disponível nesta etapa: upload do calendário, configuração de horários e duração das aulas, cadastro de coordenadores e vinculação de docentes do cadastro institucional. Turmas, grades e substituições ainda aguardam integração e ativação da licença.")
         st.caption("Nenhum cadastro ou aula da unidade principal foi copiado.")
     else:
         st.info("Inicie a edição e use Administração / Unidades e coordenadores para cadastrar uma unidade.")
@@ -2707,6 +2731,62 @@ elif modulo == "Painel geral":
         st.caption("Nenhuma grade gerada nesta sessão.")
     else:
         st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
+
+elif modulo == "Horários e duração das aulas":
+    st.title("Horários e duração das aulas")
+    st.caption("Configure os tempos de cada segmento e turno. Nenhum horário é presumido ou copiado da unidade principal.")
+    if not em_preparacao or not ambiente_selecionado or not unidade_selecionada:
+        st.info("Para a unidade operacional, use Regras e disponibilidade.")
+    else:
+        dados=dict(ambiente_selecionado["dados"])
+        config=dict(dados.get("horarios_segmentos",{}))
+        uid=unidade_selecionada["id"]
+        rev=int(ambiente_selecionado["revisao"])
+        st.caption(unidade_selecionada["nome"])
+        if config:
+            linhas=[{"Segmento e turno":seg,"Minutos por aula":time_to_min(tempos[0]["fim"])-time_to_min(tempos[0]["inicio"]),"Tempos":len(tempos),"Entrada":tempos[0]["inicio"],"Saída":tempos[-1]["fim"]} for seg,tempos in sorted(config.items())]
+            st.dataframe(pd.DataFrame(linhas),hide_index=True,use_container_width=True)
+        else:
+            st.info("Duração e horários ainda não informados.")
+        segmentos=sorted({x.rsplit(" ",1)[0] for x in config}|{"Educação Infantil","Fund I","Fund II","Médio"})
+        seg=st.selectbox("Segmento",segmentos+["Outro (personalizar)"],key="prep_seg_"+uid)
+        if seg=="Outro (personalizar)":
+            seg=st.text_input("Nome do segmento",max_chars=85,key="prep_outro_"+uid).strip()
+        turno=st.selectbox("Turno",["Manhã","Tarde"],key="prep_turno_"+uid)
+        chave=seg+" "+turno
+        anterior=config.get(chave,[])
+        k=uid+"_"+str(rev)+"_"+chave
+        dur=st.number_input("Duração da hora-aula (minutos)",min_value=1,max_value=180,value=(time_to_min(anterior[0]["fim"])-time_to_min(anterior[0]["inicio"])) if anterior else None,step=1,key="prep_dur_"+k)
+        inicio=st.text_input("Início da primeira aula (HH:MM)",value=anterior[0]["inicio"] if anterior else "",key="prep_inicio_"+k)
+        qtd=st.number_input("Quantidade de tempos por dia",min_value=1,max_value=12,value=len(anterior) if anterior else None,step=1,key="prep_qtd_"+k)
+        pausas={}
+        if qtd:
+            for i in range(1,int(qtd)):
+                pausa=time_to_min(anterior[i]["inicio"])-time_to_min(anterior[i-1]["fim"]) if i<len(anterior) else 0
+                v=st.number_input(f"Intervalo após a {i}ª aula (minutos)",min_value=0,max_value=180,value=pausa,step=1,key="prep_pausa_"+k+"_"+str(i))
+                pausas[i]=int(v)
+        tempos=None
+        if seg and dur and qtd and inicio:
+            try:
+                tempos=montar_tempos_aula(inicio,int(dur),int(qtd),pausas)
+                st.dataframe(pd.DataFrame(tempos),hide_index=True,use_container_width=True)
+                st.caption("Confira os horários antes de confirmar. O motor desta unidade ainda não está ativado.")
+            except ValueError as e:
+                st.error(str(e))
+        if st.button("Salvar horários desta unidade",disabled=tempos is None,type="primary",key="prep_salvar_"+k):
+            try:
+                inst=st.session_state["_workspace_loaded"]
+                token=token_atual()
+                if not st.session_state.get("_edicao_ativa") or not renovar_edicao(inst,token,"Horários e duração das aulas"):
+                    raise ValueError("Reserve a edição antes de salvar.")
+                config[chave]=tempos
+                dados["horarios_segmentos"]=config
+                linhas=api_request("/rest/v1/ambientes_unidades?instituicao_id=eq."+inst+"&unidade_id=eq."+uid+"&revisao=eq."+str(rev),"PATCH",{"dados":dados,"revisao":rev+1},token,"return=representation")
+                if not linhas or linhas[0]["revisao"]!=rev+1:
+                    raise ValueError("Gravação não confirmada. Atualize a página.")
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
 
 elif modulo == "Cadastro institucional de docentes":
     st.title("Cadastro institucional de docentes")
@@ -3526,17 +3606,30 @@ elif modulo == "Regras e disponibilidade":
     st.markdown("#### Horários de aulas e intervalos")
     st.caption("Edite os seis tempos de cada segmento. As pausas entre aulas são os intervalos. O sexto tempo continua opcional por turma.")
     seg_h = st.selectbox("Segmento e turno", list(horarios_configurados()), key="seg_horario")
-    tabela_h = pd.DataFrame(horarios_configurados()[seg_h])
-    edit_h = st.data_editor(tabela_h, hide_index=True, disabled=["aula"], key="horarios_"+seg_h,
+    tempos_atuais=horarios_configurados()[seg_h]
+    duracoes={time_to_min(t["fim"])-time_to_min(t["inicio"]) for t in tempos_atuais}
+    duracao=st.number_input("Duração da hora-aula regular (minutos)",min_value=1,max_value=180,value=next(iter(duracoes)) if len(duracoes)==1 else None,step=1,key="dur_regular_"+seg_h+"_"+str(st.session_state.get("_rev",0)))
+    tabela_h = pd.DataFrame(tempos_atuais)
+    if duracao is not None and duracoes!={int(duracao)}:
+        try:
+            tabela_h=pd.DataFrame(redimensionar_tempos_aula(tempos_atuais,int(duracao)))
+            st.caption("Projeção com os intervalos existentes preservados. Confira antes de salvar.")
+        except ValueError as e:
+            st.error(str(e))
+    edit_h = st.data_editor(tabela_h, hide_index=True, disabled=["aula"], key="horarios_"+seg_h+"_"+str(duracao)+"_"+str(st.session_state.get("_rev",0)),
         column_config={"aula":"Tempo","inicio":"Início (HH:MM)","fim":"Fim (HH:MM)"})
     if st.button("Salvar horários do segmento"):
         try:
             novo = dict(horarios_configurados())
             novo[seg_h] = edit_h.to_dict("records")
+            anterior=horarios_configurados()
             st.session_state.horarios_segmentos = validar_horarios_segmentos(novo)
             ok, msg = salvar_em_disco()
             if ok:
                 st.success(msg)
+            else:
+                st.session_state.horarios_segmentos=anterior
+                st.error(msg)
             if not st.session_state.grade_gerada_df.empty:
                 st.warning("A grade existente não foi recalculada. Gere outra grade quando desejar.")
         except ValueError as exc:
