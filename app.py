@@ -1729,6 +1729,23 @@ def consultar_ambiente_unidade(uid):
         raise ValueError("Provisionamento da unidade não confirmado.")
     return linhas[0]
 
+def consultar_docentes_institucionais():
+    inst=str(uuid.UUID(st.session_state["_workspace_loaded"]))
+    token=token_atual()
+    docentes=api_request("/rest/v1/docentes_institucionais?select=*&instituicao_id=eq."+inst+"&order=nome",token=token) or []
+    vinculos=api_request("/rest/v1/docentes_unidades?select=*&instituicao_id=eq."+inst,token=token) or []
+    return docentes,vinculos
+
+def quadro_vinculos_docentes(docentes,vinculos,unidades):
+    nomes={d["id"]:d for d in docentes}
+    unidades_id={u["id"]:u for u in unidades}
+    saida=[]
+    for v in vinculos:
+        d=nomes.get(v["docente_id"],{})
+        u=unidades_id.get(v["unidade_id"],{})
+        saida.append({"Professor":d.get("nome","Não identificado"),"Código interno":d.get("codigo_interno",""),"Unidade":u.get("nome","Não identificada"),"Segmento":v.get("segmento",""),"Turno":v.get("turno","A definir"),"Vínculo ativo":bool(v.get("ativo") and d.get("ativo")),"Nome na grade anterior":v.get("nome_legado") or ""})
+    return pd.DataFrame(saida,columns=["Professor","Código interno","Unidade","Segmento","Turno","Vínculo ativo","Nome na grade anterior"]).sort_values(["Professor","Unidade"]).reset_index(drop=True)
+
 def segmento_remuneracao(segmento):
     # A classificação vem da turma efetivamente coberta, não do cargo do substituto.
     t=texto_celula(segmento).casefold()
@@ -2564,7 +2581,7 @@ with st.sidebar:
     st.markdown("### Navegação")
     categorias={
         "Início":["Painel geral"],
-        "Cadastros":["Importação de cadastros","Calendário acadêmico","Turmas e salas físicas","Professores e carga horária","Distribuição docente","Regras e disponibilidade"],
+        "Cadastros":["Importação de cadastros","Calendário acadêmico","Turmas e salas físicas","Cadastro institucional de docentes","Professores e carga horária","Distribuição docente","Regras e disponibilidade"],
         "Grade regular":["Análise da grade histórica","Aulas compartilhadas","Geração da grade regular","Fixação e movimentação de aulas","Proteção de turnos e turmas"],
         "Atividades e unidades":["Acompanhamentos pedagógicos","Escolinhas culturais e esportivas","Outras unidades"],
         "Substituições":["Disponibilidade para substituições","Controle de substituições","Relatórios de substituições"],
@@ -2578,7 +2595,7 @@ with st.sidebar:
     if em_preparacao:
         categorias={"Início":["Preparação da unidade"]}
         if edicao_liberada and unidade_selecionada:
-            categorias["Cadastros"]=["Calendário acadêmico"]
+            categorias["Cadastros"]=["Calendário acadêmico","Cadastro institucional de docentes"]
         if edicao_liberada and st.session_state.get("_papel_workspace")=="admin":
             categorias["Administração"]=["Unidades e coordenadores"]
     anterior=st.session_state.get("modulo_atual")
@@ -2668,7 +2685,7 @@ if modulo == "Preparação da unidade":
         st.success("Ambiente independente provisionado automaticamente.")
         st.caption("Revisão da preparação: "+str(ambiente_selecionado["revisao"]))
         st.metric("Eventos de calendário",len(dados.get("calendario_df",[])))
-        st.info("Disponível nesta etapa: upload do calendário e cadastro de coordenadores. A grade, docentes, turmas, substituições e demais módulos possuem estrutura inicial vazia; a operação será liberada após integração entre unidades e autorização da licença.")
+        st.info("Disponível nesta etapa: upload do calendário, cadastro de coordenadores e vinculação de docentes do cadastro institucional. Turmas, grades e substituições ainda aguardam integração e ativação da licença.")
         st.caption("Nenhum cadastro ou aula da unidade principal foi copiado.")
     else:
         st.info("Inicie a edição e use Administração / Unidades e coordenadores para cadastrar uma unidade.")
@@ -2690,6 +2707,113 @@ elif modulo == "Painel geral":
         st.caption("Nenhuma grade gerada nesta sessão.")
     else:
         st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
+
+elif modulo == "Cadastro institucional de docentes":
+    st.title("Cadastro institucional de docentes")
+    st.caption("Um identificador permanente por professor. Vincule o mesmo cadastro a várias unidades, sem duplicar a pessoa. O código interno é opcional e permite distinguir homônimos.")
+    if not api_config():
+        st.info("Conecte-se ao banco institucional para usar esta funcionalidade.")
+    else:
+        try:
+            docentes,vinculos=consultar_docentes_institucionais()
+            unidades,_=consultar_cadastro_unidades()
+            inst=st.session_state["_workspace_loaded"]
+            token=token_atual()
+            admin=st.session_state.get("_papel_workspace")=="admin" and edicao_liberada
+            unidade=unidade_selecionada
+            quadro=quadro_vinculos_docentes(docentes,vinculos,unidades)
+            ativos={d["id"] for d in docentes if d["ativo"]}
+            contagens={}
+            for v in vinculos:
+                if v["ativo"] and v["docente_id"] in ativos:
+                    contagens.setdefault(v["docente_id"],set()).add(v["unidade_id"])
+            c=st.columns(3)
+            c[0].metric("Docentes institucionais",len(docentes))
+            c[1].metric("Vínculos ativos nesta unidade",sum(v["ativo"] and v["docente_id"] in ativos and unidade is not None and v["unidade_id"]==unidade["id"] for v in vinculos))
+            c[2].metric("Docentes em várias unidades",sum(len(us)>1 for us in contagens.values()))
+            st.caption("O cadastro institucional ainda não substitui os nomes usados pelo motor da grade original. A ligação com a grade e o controle de conflitos entre unidades serão integrados na próxima etapa.")
+            if unidade:
+                st.subheader("Equipe — "+unidade["nome"])
+                st.dataframe(quadro[quadro["Unidade"]==unidade["nome"]],hide_index=True,use_container_width=True)
+            with st.expander("Todos os docentes e vínculos",expanded=False):
+                lista=pd.DataFrame([{"Professor":d["nome"],"Código interno":d["codigo_interno"],"Ativo":d["ativo"],"Unidades vinculadas":len(contagens.get(d["id"],set()))} for d in docentes],columns=["Professor","Código interno","Ativo","Unidades vinculadas"])
+                st.dataframe(lista,hide_index=True,use_container_width=True)
+                st.dataframe(quadro,hide_index=True,use_container_width=True)
+                st.download_button("Exportar cadastro e vínculos",gerar_excel_bytes({"Docentes":lista,"Vinculos":quadro}),file_name="docentes_institucionais.xlsx")
+            if unidade and unidade["situacao"]=="operacional":
+                legados=set(st.session_state.professores_df["Professor"].dropna().astype(str))
+                mapeados={v["nome_legado"] for v in vinculos if v["unidade_id"]==unidade["id"] and v.get("nome_legado")}
+                if legados!=mapeados:
+                    st.warning("Há diferenças entre a grade anterior e o cadastro institucional. Não serão unificadas automaticamente.")
+                    st.write("Na grade sem vínculo institucional: "+(", ".join(sorted(legados-mapeados)) or "nenhum"))
+                    st.write("Vínculo histórico sem nome atual na grade: "+(", ".join(sorted(mapeados-legados)) or "nenhum"))
+            if admin:
+                rotulos={d["id"]:d["nome"]+(" | "+d["codigo_interno"] if d["codigo_interno"] else "")+(" (inativo)" if not d["ativo"] else "") for d in docentes}
+                with st.expander("Cadastrar novo professor"):
+                    nome=st.text_input("Nome completo",max_chars=180,key="doc_novo_nome")
+                    codigo=st.text_input("Código interno opcional",max_chars=80,key="doc_novo_codigo")
+                    semelhantes=sugerir_docentes([nome.strip()],[d["nome"] for d in docentes]) if nome.strip() else pd.DataFrame()
+                    exatos=[d for d in docentes if normalizar_nome_docente(d["nome"])==normalizar_nome_docente(nome) and nome.strip()]
+                    if exatos:
+                        st.warning("Já existe nome igual ou equivalente. Use o cadastro existente, salvo homônimo confirmado com código distinto.")
+                    elif not semelhantes.empty:
+                        st.dataframe(semelhantes,hide_index=True,use_container_width=True)
+                    confirma=st.checkbox("Conferi que se trata de uma pessoa ainda não cadastrada.",key="doc_confirma_novo")
+                    if st.button("Criar professor",disabled=not nome.strip() or not confirma or bool(exatos and not codigo.strip()),key="doc_criar"):
+                        linhas=api_request("/rest/v1/docentes_institucionais","POST",{"instituicao_id":inst,"nome":nome.strip(),"codigo_interno":codigo.strip()},token,"return=representation")
+                        if linhas:
+                            st.rerun()
+                        else:
+                            st.error("Cadastro não confirmado.")
+                if docentes and unidade:
+                    st.subheader("Vincular professor a esta unidade")
+                    uid=unidade["id"]
+                    existentes={v["docente_id"]:v for v in vinculos if v["unidade_id"]==uid}
+                    ids=[d["id"] for d in docentes if d["ativo"] or d["id"] in existentes]
+                    if ids:
+                        did=st.selectbox("Professor",ids,format_func=lambda k:rotulos[k],key="doc_vinc_"+uid)
+                        v=existentes.get(did)
+                        with st.form("doc_vinc_form_"+uid+"_"+did):
+                            seg=st.text_input("Segmentos ou áreas",v.get("segmento","") if v else "",max_chars=180)
+                            turnos=["A definir","Manhã","Tarde","Ambos","Outro"]
+                            turno=st.selectbox("Turno",turnos,index=turnos.index(v.get("turno","A definir") if v else "A definir"))
+                            ativo=st.checkbox("Vínculo ativo",value=v["ativo"] if v else True,disabled=v is None)
+                            if v and v.get("nome_legado"):
+                                st.caption("Vínculo histórico: "+v["nome_legado"]+". A alteração não modifica a grade anterior.")
+                            if st.form_submit_button("Salvar vínculo",type="primary"):
+                                corpo={"segmento":seg.strip(),"turno":turno}
+                                if v:
+                                    corpo["ativo"]=ativo
+                                    linhas=api_request("/rest/v1/docentes_unidades?instituicao_id=eq."+inst+"&unidade_id=eq."+uid+"&docente_id=eq."+did,"PATCH",corpo,token,"return=representation")
+                                else:
+                                    corpo.update(instituicao_id=inst,unidade_id=uid,docente_id=did)
+                                    linhas=api_request("/rest/v1/docentes_unidades","POST",corpo,token,"return=representation")
+                                if linhas:
+                                    st.rerun()
+                                else:
+                                    st.error("Vínculo não confirmado.")
+                if docentes:
+                    with st.expander("Editar cadastro institucional"):
+                        did=st.selectbox("Professor para editar",list(rotulos),format_func=lambda k:rotulos[k],key="doc_editar")
+                        d=next(d for d in docentes if d["id"]==did)
+                        with st.form("doc_editar_"+did):
+                            nome=st.text_input("Nome",d["nome"],max_chars=180)
+                            codigo=st.text_input("Código interno",d["codigo_interno"],max_chars=80)
+                            ativo=st.checkbox("Ativo no cadastro institucional",value=d["ativo"])
+                            st.caption("Não altera nomes nem carga horária da grade anterior. Os vínculos permanecem associados ao mesmo identificador.")
+                            if st.form_submit_button("Salvar cadastro"):
+                                if not nome.strip():
+                                    st.error("Informe o nome.")
+                                else:
+                                    linhas=api_request("/rest/v1/docentes_institucionais?instituicao_id=eq."+inst+"&id=eq."+did,"PATCH",{"nome":nome.strip(),"codigo_interno":codigo.strip(),"ativo":ativo},token,"return=representation")
+                                    if linhas:
+                                        st.rerun()
+                                    else:
+                                        st.error("Alteração não confirmada.")
+            else:
+                st.caption("Somente administradores com edição reservada podem alterar o cadastro institucional.")
+        except Exception:
+            st.error("Não foi possível consultar ou gravar docentes. Confira a conexão, a autorização e possíveis duplicidades.")
 
 elif modulo == "Unidades e coordenadores":
     st.title("Unidades e coordenadores")
