@@ -255,6 +255,8 @@ def api_request(path, method="GET", body=None, token=None, prefer=None):
         headers["Authorization"] = "Bearer " + token
     if prefer:
         headers["Prefer"] = prefer
+    if token and st.session_state.get("_sessao_edicao"):
+        headers["X-Edit-Session"] = str(st.session_state["_sessao_edicao"])
     req = urllib.request.Request(url + path, data=json.dumps(body, allow_nan=False).encode() if body is not None else None, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=20) as response:
         raw = response.read()
@@ -373,7 +375,7 @@ def painel_comercial(token,usuario):
         st.dataframe(pd.DataFrame(vinculados)[["usuario_id","papel"]],hide_index=True,use_container_width=True)
     with st.expander("Vincular conta existente"):
         uid=st.text_input("ID da conta (UUID)",key="com_uid_"+escolhido)
-        papel=st.selectbox("Permissão",["admin","editor"],format_func=lambda p:"Administrador institucional" if p=="admin" else "Editor",key="com_papel_"+escolhido)
+        papel=st.selectbox("Permissão",["admin","editor","leitor"],format_func=lambda p:{"admin":"Administrador institucional","editor":"Editor","leitor":"Consulta"}[p],key="com_papel_"+escolhido)
         if st.button("Autorizar usuário",disabled=not l or len(vinculados)>=l.get("limite_usuarios",0) or not uid.strip(),key="com_autorizar"):
             try:
                 uid=str(uuid.UUID(uid.strip()))
@@ -389,6 +391,108 @@ def painel_comercial(token,usuario):
             if st.button("Revogar acesso",disabled=not conf):
                 api_request("/rest/v1/instituicao_membros?instituicao_id=eq."+escolhido+"&usuario_id=eq."+alvo,"DELETE",token=token)
                 st.rerun()
+
+def sessao_edicao():
+    if "_sessao_edicao" not in st.session_state:
+        st.session_state["_sessao_edicao"]=str(uuid.uuid4())
+    return st.session_state["_sessao_edicao"]
+
+def liberar_edicao(inst=None,remover_presenca=False):
+    if not api_config() or not st.session_state.get("_sessao_edicao"):
+        return
+    inst=inst or st.session_state.get("_workspace_loaded")
+    if not inst:
+        return
+    filtro="instituicao_id=eq."+str(uuid.UUID(inst))+"&sessao_id=eq."+sessao_edicao()
+    token=token_atual()
+    api_request("/rest/v1/edicao_institucional?"+filtro,"DELETE",token=token)
+    if remover_presenca:
+        api_request("/rest/v1/presenca_institucional?"+filtro,"DELETE",token=token)
+    st.session_state["_edicao_ativa"]=False
+
+def consultar_edicao(inst,token):
+    linhas=api_request("/rest/v1/edicao_institucional?select=*&instituicao_id=eq."+inst,token=token) or []
+    if linhas and pd.Timestamp(linhas[0]["expira_em"])>pd.Timestamp.now(tz="UTC"):
+        return linhas[0]
+    return None
+
+def renovar_edicao(inst,token,modulo):
+    sid=sessao_edicao()
+    linhas=api_request("/rest/v1/edicao_institucional?instituicao_id=eq."+inst+"&sessao_id=eq."+sid,"PATCH",{"modulo":modulo},token,"return=representation") or []
+    return bool(linhas and linhas[0]["sessao_id"]==sid)
+
+def reservar_edicao(inst,token,modulo):
+    sid=sessao_edicao()
+    uid=st.session_state["_auth"]["user"]["id"]
+    dados={"instituicao_id":inst,"sessao_id":sid,"usuario_id":uid,"modulo":modulo}
+    try:
+        linhas=api_request("/rest/v1/edicao_institucional?on_conflict=instituicao_id","POST",dados,token,"resolution=merge-duplicates,return=representation") or []
+        return bool(linhas and linhas[0]["sessao_id"]==sid)
+    except urllib.error.HTTPError as e:
+        if e.code in (400,403,409,423):
+            return False
+        raise
+
+def painel_presenca():
+    if not api_config():
+        st.session_state["_edicao_ativa"]=True
+        return
+    inst=st.session_state.get("_workspace_loaded")
+    if not inst:
+        return
+    anterior=bool(st.session_state.get("_edicao_ativa"))
+    try:
+        token=token_atual()
+        sid=sessao_edicao()
+        modulo=str(st.session_state.get("modulo_atual","Consulta"))[:120]
+        uid=st.session_state["_auth"]["user"]["id"]
+        dados={"instituicao_id":inst,"sessao_id":sid,"usuario_id":uid,"modulo":modulo}
+        api_request("/rest/v1/presenca_institucional?on_conflict=instituicao_id,sessao_id","POST",dados,token,"resolution=merge-duplicates,return=minimal")
+        atual=consultar_edicao(inst,token)
+        minha=bool(atual and atual["sessao_id"]==sid and atual["usuario_id"]==uid)
+        if minha:
+            minha=renovar_edicao(inst,token,modulo)
+        st.session_state["_edicao_ativa"]=minha
+        st.markdown("### Edição e presença")
+        if minha:
+            st.success("Você reservou a edição da instituição.")
+            if st.button("Liberar edição",key="liberar_edicao"):
+                if serializar_estado_json()!=st.session_state.get("_saved_state"):
+                    st.warning("Há alterações não gravadas. Salve ou baixe o backup antes de liberar.")
+                else:
+                    liberar_edicao(inst)
+                    st.rerun()
+        elif atual:
+            st.warning(str(atual["nome_exibicao"])+" está editando: "+str(atual["modulo"]))
+            st.caption("Consulta liberada. Aguarde a liberação ou a expiração da reserva.")
+        elif st.session_state.get("_papel_workspace") in ("admin","editor"):
+            if st.button("Iniciar edição",key="reservar_edicao",type="primary",use_container_width=True):
+                if serializar_estado_json()!=st.session_state.get("_saved_state"):
+                    st.warning("Há alterações locais. Baixe o backup antes de recarregar a instituição.")
+                else:
+                    if reservar_edicao(inst,token,modulo):
+                        # Recarrega a revisão atual antes de abrir as telas de edição.
+                        st.session_state["_edicao_ativa"]=True
+                        st.session_state.pop("_workspace_loaded",None)
+                        st.rerun()
+                    else:
+                        st.warning("Outra sessão reservou a edição. Atualize o painel.")
+        else:
+            st.caption("Acesso de consulta.")
+        pessoas=api_request("/rest/v1/presenca_institucional?select=sessao_id,usuario_id,nome_exibicao,modulo,ultimo_sinal&instituicao_id=eq."+inst+"&order=ultimo_sinal.desc&limit=100",token=token) or []
+        limite=pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=3)
+        presentes=[p for p in pessoas if pd.Timestamp(p["ultimo_sinal"])>limite]
+        st.caption(f"{len({p['usuario_id'] for p in presentes})} usuário(s) ativo(s) • {len(presentes)} sessão(ões)")
+        for p in presentes:
+            editando=bool(atual and p["sessao_id"]==atual["sessao_id"])
+            st.text(str(p["nome_exibicao"])+(" (você)" if p["sessao_id"]==sid else "")+" — "+("Editando" if editando else "Consultando"))
+            st.caption(str(p["modulo"]))
+        st.caption("Atualização a cada 30 segundos. Reserva expira após 8 minutos sem renovação.")
+        if anterior!=minha:
+            st.rerun()
+    except Exception:
+        st.session_state["_edicao_ativa"]=False
+        st.warning("Não foi possível confirmar a reserva de edição. Gravações serão bloqueadas até reconectar.")
 
 def entrar_workspace():
     if not api_config():
@@ -411,9 +515,14 @@ def entrar_workspace():
                 st.error("Não foi possível entrar. Confira as credenciais e a configuração.")
         st.stop()
     if st.sidebar.button("Atualizar página", key="atualizar_auth", use_container_width=True):
-        st.rerun()
+        if st.session_state.get("_workspace_loaded") and serializar_estado_json()!=st.session_state.get("_saved_state"):
+            st.sidebar.warning("Salve ou baixe o backup das alterações locais antes de atualizar.")
+        else:
+            st.session_state.pop("_workspace_loaded",None)
+            st.rerun()
     if st.sidebar.button("Sair da conta", key="sair_auth"):
         try:
+            liberar_edicao(remover_presenca=True)
             api_request("/auth/v1/logout", "POST", token=token_atual())
         except Exception:
             pass
@@ -426,12 +535,14 @@ def entrar_workspace():
         if gestor:
             ambiente=st.sidebar.radio("Ambiente",["Instituição","Administração comercial"],key="_ambiente")
             if ambiente=="Administração comercial":
+                if st.session_state.get("_workspace_loaded"):
+                    liberar_edicao(remover_presenca=True)
                 painel_comercial(token,usuario)
                 st.stop()
         membros = api_request("/rest/v1/instituicao_membros?select=instituicao_id,papel,instituicoes(nome)&usuario_id=eq."+usuario, token=token) or []
-        editores = [m for m in membros if m["papel"] in ("admin","editor")]
+        editores = [m for m in membros if m["papel"] in ("admin","editor","leitor")]
         if not editores:
-            st.warning("Conta sem vínculo institucional de edição. Solicite autorização ao administrador.")
+            st.warning("Conta sem vínculo institucional. Solicite autorização ao administrador.")
             st.stop()
         ids = [m["instituicao_id"] for m in editores]
         nomes = {m["instituicao_id"]:m["instituicoes"]["nome"] for m in editores}
@@ -455,9 +566,12 @@ def entrar_workspace():
                 st.sidebar.warning("Licença próxima do vencimento. Renove e baixe seu backup antes do bloqueio.")
         st.session_state["_licenca_situacao"]=situacao
         if st.session_state.get("_workspace_loaded") != escolhido:
+            anterior_inst=st.session_state.get("_workspace_loaded")
+            if anterior_inst and anterior_inst!=escolhido:
+                liberar_edicao(anterior_inst,remover_presenca=True)
             # Não herdar dados de outro usuário/instituição.
             for k in list(st.session_state.keys()):
-                if k not in ("_auth","_workspace","_ambiente","_licenca_situacao"):
+                if k not in ("_auth","_workspace","_ambiente","_licenca_situacao","_sessao_edicao","_edicao_ativa"):
                     del st.session_state[k]
             init_session_state()
             linhas = api_request("/rest/v1/instituicao_estado?select=dados,revisao,atualizado_em&instituicao_id=eq." + escolhido, token=token)
@@ -468,6 +582,7 @@ def entrar_workspace():
             st.session_state["_workspace_loaded"] = escolhido
             st.session_state["_saved_state"] = serializar_estado_json()
         st.session_state["_papel_workspace"] = next(m["papel"] for m in editores if m["instituicao_id"] == escolhido)
+        sessao_edicao()
         st.sidebar.caption("Conectado ao banco privado")
     except Exception:
         st.error("Não foi possível carregar a instituição com segurança. Tente sair e entrar novamente.")
@@ -602,6 +717,8 @@ def salvar_em_disco():
         inst = st.session_state["_workspace_loaded"]
         rev = st.session_state["_rev"]
         token = token_atual()
+        if not st.session_state.get("_edicao_ativa") or not renovar_edicao(inst,token,str(st.session_state.get("modulo_atual","Edição"))[:120]):
+            return False,"Edição não reservada nesta sessão. Nenhum dado foi gravado."
         corpo = {"dados":dados,"revisao":rev+1,"atualizado_em":datetime.now().astimezone().isoformat()}
         if rev == 0:
             corpo["instituicao_id"] = inst
@@ -2093,10 +2210,14 @@ with col_title:
     """, unsafe_allow_html=True)
 
 with st.sidebar:
+    if api_config():
+        if hasattr(st,"fragment"):
+            st.fragment(run_every=30)(painel_presenca)()
+        else:
+            painel_presenca()
+    edicao_liberada=not api_config() or bool(st.session_state.get("_edicao_ativa"))
     st.markdown("### 🧭 Módulos do Sistema")
-    modulo = st.radio(
-        "Selecione a etapa:",
-        [
+    modulos=[
             "Painel geral",
             "Identidade visual",
             "Calendário acadêmico",
@@ -2119,7 +2240,11 @@ with st.sidebar:
             "Impressão e relatórios",
             "Histórico de versões"
         ]
-    )
+    if not edicao_liberada:
+        modulos=["Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios"]
+    if st.session_state.get("modulo_atual") not in modulos:
+        st.session_state["modulo_atual"]=modulos[0]
+    modulo=st.radio("Selecione a etapa:",modulos,key="modulo_atual")
     st.divider()
     st.markdown("### 💾 Backup e restauração")
     st.caption("Backup de segurança: contém também as duas logomarcas.")
@@ -2135,10 +2260,10 @@ with st.sidebar:
         data=serializar_estado_json().encode("utf-8"),
         file_name=f"backup_horarios_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
         mime="application/json",
-        use_container_width=True, key="backup_baixar"
+        use_container_width=True, key="backup_baixar",disabled=api_config() and st.session_state.get("_papel_workspace")=="leitor"
     )
     st.divider()
-    arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json")
+    arq_backup = st.file_uploader("Restaurar backup (.json)", type=["json"], key="up_backup_json",disabled=not edicao_liberada) if edicao_liberada else None
     if arq_backup is not None:
         st.caption("A restauração substitui os cadastros presentes no arquivo. Baixe o estado atual antes de confirmar.")
         confirmar = st.checkbox("Confirmo a substituição dos dados", key="backup_confirmar")
@@ -2161,7 +2286,7 @@ with st.sidebar:
         st.success(st.session_state.pop("_aviso_backup"))
     if api_config():
         st.divider()
-        if st.button("Salvar tudo no banco", use_container_width=True, key="backup_gravar"):
+        if st.button("Salvar tudo no banco", use_container_width=True, key="backup_gravar",disabled=not edicao_liberada):
             ok, msg = salvar_em_disco()
             if ok:
                 st.success(msg)
@@ -3363,7 +3488,7 @@ elif modulo == "Histórico de versões":
         try:
             inst = st.session_state["_workspace_loaded"]
             token = token_atual()
-            versoes = api_request("/rest/v1/historico_versoes?select=revisao,atualizado_em,arquivado_em&instituicao_id=eq."+inst+"&order=revisao.desc&limit=100", token=token) or []
+            versoes = api_request("/rest/v1/historico_versoes?select=revisao,atualizado_em,arquivado_em,autor_id,autor_nome,campos_alterados&instituicao_id=eq."+inst+"&order=revisao.desc&limit=100", token=token) or []
             if not versoes:
                 st.info("Ainda não há versões arquivadas.")
             else:
@@ -3375,6 +3500,10 @@ elif modulo == "Histórico de versões":
                     return f"Revisão {v['revisao']} — {hora}" + (" (sessão atual)" if v["revisao"]==atual_rev else "")
                 selecionada = st.selectbox("Escolha uma versão",versoes,format_func=rotulo_versao,key="hist_rev")
                 rev = int(selecionada["revisao"])
+                st.caption("Responsável pela gravação: "+str(selecionada.get("autor_nome") or "Não registrado (versão anterior ou manutenção administrativa)"))
+                campos=selecionada.get("campos_alterados")
+                if campos is not None:
+                    st.caption("Cadastros alterados: "+(", ".join(campos) if campos else "Nenhum campo de dados"))
                 linhas = api_request("/rest/v1/historico_versoes?select=dados&instituicao_id=eq."+inst+"&revisao=eq."+str(rev),token=token)
                 if not linhas:
                     st.warning("Versão indisponível.")
