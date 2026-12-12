@@ -809,6 +809,102 @@ def comparar_grades(antes,depois):
         linhas.append({"Turma":turma,"Dia":dia,"Horario":hor,"Disciplina antes":x[0] if x else "","Professor antes":" / ".join(x[1]) if x else "","Sala antes":x[2] if x else "","Disciplina depois":y[0] if y else "","Professor depois":" / ".join(y[1]) if y else "","Sala depois":y[2] if y else "","Tipo":tipo})
     return pd.DataFrame(linhas,columns=["Turma","Dia","Horario","Disciplina antes","Professor antes","Sala antes","Disciplina depois","Professor depois","Sala depois","Tipo"]),sum(a[k]==b[k] for k in set(a)&set(b))
 
+def auditar_solucao(grade,coord_auto,matriz,turmas,professores,grupos,fixas,coord_fixa,compromissos,intervalo,exigido):
+    """Validação independente da saída do solver antes de oferecer publicação."""
+    erros = []
+    if grade.empty:
+        return ["Grade vazia."]
+    slots = {r["Turma"]:obter_slots_ativos_turma(r) for _,r in turmas.iterrows()}
+    def chave_slot(sl):
+        return (sl["Turma"],sl["Dia"],sl["Inicio"]+" - "+sl["Fim"],str(sl["Sala"]))
+    previstos = {chave_slot(sl) for lista in slots.values() for sl in lista}
+    reais = [(r["Turma"],r["Dia"],r["Horario"],str(r["Sala"])) for r in grade.to_dict("records")]
+    if len(reais)!=len(set(reais)) or set(reais)!=previstos:
+        erros.append("Cobertura de horários, turmas ou salas diferente da configuração.")
+    from collections import Counter
+    def vinculo(r):
+        return (r["Turma"],r["Disciplina"],nomes_docentes(r["Professor"]))
+    esperado = Counter()
+    for r in matriz.to_dict("records"):
+        esperado[vinculo(r)] += int(r["Aulas_Semana"])
+    obtido = Counter(vinculo(r) for r in grade.to_dict("records"))
+    if esperado!=obtido:
+        erros.append("Carga curricular diferente da matriz.")
+    if any(n>2 for n in Counter((r["Turma"],r["Dia"],r["Disciplina"]) for r in grade.to_dict("records")).values()):
+        erros.append("Mais de dois tempos da mesma disciplina no dia.")
+    gl,gc = validar_grupos_compartilhados(matriz,grupos,slots)
+    indice = {vinculo(r):i for i,r in matriz.iterrows()}
+    obrigatorias = resolver_aulas_fixadas(fixas,matriz,slots,gl,gc,intervalo)
+    mapa_grade = {(r["Turma"],r["Dia"],r["Horario"]):vinculo(r) for r in grade.to_dict("records")}
+    for i,j in obrigatorias:
+        r = matriz.loc[i]
+        sl = slots[r["Turma"]][j]
+        if mapa_grade.get((r["Turma"],sl["Dia"],sl["Inicio"]+" - "+sl["Fim"]))!=vinculo(r):
+            erros.append("Fixação não preservada: "+str(r["Turma"]))
+    eventos_grupos = {}
+    aulas = {p:set() for p in professores.index}
+    salas = {}
+    for r in grade.to_dict("records"):
+        a,b=map(time_to_min,r["Horario"].split(" - "))
+        i=indice.get(vinculo(r))
+        g=gl.get(i)
+        evento = (r["Dia"],a,b,r["Turno"],g if g is not None else r["Turma"],r["Disciplina"])
+        if g is not None:
+            eventos_grupos.setdefault((g,r["Dia"],a,b),set()).add(r["Turma"])
+        salas.setdefault((r["Sala"],r["Dia"]),[]).append((a,b,r["Turma"]))
+        for p in nomes_docentes(r["Professor"]):
+            if p not in aulas:
+                erros.append("Professor ausente do cadastro: "+p)
+                continue
+            if bool(professores.loc[p,"Bloqueio_Manha" if r["Turno"]=="Manhã" else "Bloqueio_Tarde"]):
+                erros.append("Bloqueio de turno desrespeitado: "+p)
+            aulas[p].add(evento)
+    for (g,d,a,b),ts in eventos_grupos.items():
+        indices,comuns=gc[g]
+        if ts!={matriz.loc[i,"Turma"] for i in indices} or (d,a,b) not in comuns:
+            erros.append("Grupo compartilhado dessincronizado: "+g)
+    for (s,d),lista in salas.items():
+        if any(intervals_overlap(a,b,c,f) for j,(a,b,t) in enumerate(lista) for c,f,u in lista[j+1:]):
+            erros.append("Choque de sala: "+str(s)+" / "+d)
+    for p,lista in aulas.items():
+        lista = sorted(lista)
+        contagem = Counter(d for d,a,b,t,g,disc in lista)
+        if any(n>int(professores.loc[p,"Max_Aulas_Dia"]) for n in contagem.values()):
+            erros.append("Limite diário desrespeitado: "+p)
+        for j,(d,a,b,t,g,disc) in enumerate(lista):
+            if any(dd==d and intervals_overlap(a,b,c,f) for dd,c,f in compromissos[p]):
+                erros.append("Choque com compromisso fixo: "+p+" / "+d)
+            for dd,c,f,tt,gg,discc in lista[j+1:]:
+                if d!=dd:
+                    continue
+                if intervals_overlap(a,b,c,f):
+                    erros.append("Choque docente: "+p+" / "+d)
+                elif t!=tt:
+                    if (c-b if t=="Manhã" else a-f)<intervalo:
+                        erros.append("Intervalo entre turnos insuficiente: "+p+" / "+d)
+    for p,lista in aulas.items():
+        if not lista:
+            continue
+        fixados = coord_fixa[p]
+        autos = []
+        for r in coord_auto[coord_auto["Professor"]==p].to_dict("records"):
+            a,b=time_to_min(r["Inicio"]),time_to_min(r["Fim"])
+            turnos = [t for t in ("Manhã","Tarde") if any(seg.endswith(t) and min(time_to_min(x["inicio"]) for x in cfg)<=a<b<=max(time_to_min(x["fim"]) for x in cfg) for seg,cfg in horarios_configurados().items())]
+            if len(turnos)!=1 or b-a!=exigido or bool(professores.loc[p,"Bloqueio_Manha" if turnos[0]=="Manhã" else "Bloqueio_Tarde"]):
+                erros.append("Coordenação automática inválida: "+p)
+                continue
+            autos.append((r["Dia"],turnos[0],a,b))
+            if any(d==r["Dia"] and intervals_overlap(a,b,c,f) for d,c,f in compromissos[p]):
+                erros.append("Coordenação em choque com compromisso fixo: "+p)
+        if exigido and max([b-a for d,t,a,b in fixados+autos],default=0)<exigido:
+            erros.append("Coordenação semanal insuficiente: "+p)
+        for d,t,a,b in fixados+autos:
+            for dd,c,f,tt,g,disc in lista:
+                sl={"Dia":dd,"Turno":tt,"Min_Ini":c,"Min_Fim":f}
+                if conflito_coordenacao(sl,d,t,a,b,intervalo):
+                    erros.append("Coordenação em conflito com aula ou intervalo: "+p)
+    return sorted(set(erros))
+
 def gerar_grade_ortools(referencia=None):
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
@@ -1131,6 +1227,9 @@ def gerar_grade_ortools(referencia=None):
         model.Minimize(custo_secundario-peso_exato*sum(manter_exata)-peso_disc*sum(manter_disciplina))
     else:
         model.Minimize(custo_secundario)
+    erro_modelo = model.Validate()
+    if erro_modelo:
+        return None,"Modelo matemático inválido: "+erro_modelo
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 30.0 if referencia_indexada else 15.0
     status = solver.Solve(model)
@@ -1160,9 +1259,14 @@ def gerar_grade_ortools(referencia=None):
     qualidade = "Otimização concluída." if status == cp_model.OPTIMAL else "Solução viável; melhoria adicional pode ser possível."
     formato_h = lambda m:f"{m//60:02d}:{m%60:02d}"
     coord_resultado = [{"Professor":p,"Dia":d,"Inicio":formato_h(a),"Fim":formato_h(b)} for p,d,a,b,v in escolhas_coord if solver.Value(v)]
-    st.session_state["_coord_resultado_temporario"] = pd.DataFrame(coord_resultado,columns=SCHEMAS["coordenacao_gerada_df"])
+    grade_final = pd.DataFrame(resultado,columns=SCHEMAS["grade_gerada_df"])
+    coord_final = pd.DataFrame(coord_resultado,columns=SCHEMAS["coordenacao_gerada_df"])
+    erros = auditar_solucao(grade_final,coord_final,matriz_df,turmas_df,profs_df,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df,coord_fixa,compromissos_prof,intervalo,exigido)
+    if erros:
+        return None,"Auditoria pós-cálculo rejeitou a proposta: "+"; ".join(erros[:10])
+    st.session_state["_coord_resultado_temporario"] = coord_final
     aviso = f" Atenção: {pendencias_atividades} atividade(s) sem professor definido não puderam ser cruzadas." if pendencias_atividades else ""
-    return pd.DataFrame(resultado), "Grade gerada respeitando as restrições modeladas. " + qualidade + aviso
+    return grade_final, "Auditoria pós-cálculo aprovada para as restrições modeladas. " + qualidade + aviso
 
 # ==============================================================================
 # 4. GERADOR DE PDF A4 DUPLO PARA PORTAS DAS SALAS (MANHÃ + TARDE)
@@ -2003,6 +2107,7 @@ elif modulo == "Geração da grade regular":
         else:
             st.subheader("Prévia — ainda não publicada")
             st.info(previa["msg"])
+            st.caption("A auditoria pós-cálculo verifica cobertura, carga curricular, fixações, sincronização, salas, docentes, coordenação e bloqueios cadastrados. Não substitui a validação pedagógica de dados pendentes.")
             diff = previa["diff"]
             c = st.columns(4)
             c[0].metric("Aulas propostas",len(previa["grade"]))
