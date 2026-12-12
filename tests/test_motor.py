@@ -1,0 +1,119 @@
+"""Regression tests for the real app.py solver, without loading UI or school data."""
+import ast
+import pathlib
+import re
+import types
+import unittest
+from collections import Counter
+import pandas as pd
+from ortools.sat.python import cp_model
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NAMES = {
+    "time_to_min", "intervals_overlap", "horarios_configurados", "obter_slots_ativos_turma",
+    "nomes_docentes", "validar_grupos_compartilhados", "resolver_aulas_fixadas",
+    "janelas_coordenacao", "conflito_coordenacao", "datas_suspensas",
+    "chave_horario_grade", "assinatura_aula", "indexar_grade_comparacao",
+    "comparar_grades", "gerar_grade_ortools", "diagnosticar_grade",
+}
+CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
+
+class State(dict):
+    __getattr__ = dict.__getitem__
+    __setattr__ = dict.__setitem__
+
+def load_engine():
+    source = (ROOT / "app.py").read_text(encoding="utf-8")
+    compile(source, "app.py", "exec")  # validates the entire application's syntax
+    tree = ast.parse(source)
+    body = [
+        n for n in tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name in NAMES)
+        or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in CONSTANTS for t in n.targets))
+    ]
+    st = types.SimpleNamespace(session_state=State())
+    ns = {"pd":pd, "cp_model":cp_model, "st":st, "re":re}
+    exec(compile(ast.Module(body=body,type_ignores=[]),"app_engine","exec"),ns)
+    assert NAMES <= ns.keys()
+    return ns,st.session_state
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.f,self.s=load_engine()
+        for k,cols in self.f["SCHEMAS"].items():
+            self.s[k]=pd.DataFrame(columns=cols)
+        self.s.horarios_segmentos={"Fund II Manhã":self.f["SLOTS_DEFINICAO"]["Fund II Manhã"][:2]}
+        self.s.periodo_letivo={"inicio":"","fim":""}
+        self.s.regras={"intervalo_min":90,"coordenacao_min":50,"bloquear_extensao":True,"peso_janelas":1}
+        self.s.turmas_df=pd.DataFrame([
+            {"Turma":t,"Serie":"6º","Segmento":"Fund II Manhã","Turno":"Manhã","Sala":s,"Dias_6_Aula":""}
+            for t,s in [("T1","S1"),("T2","S2")]
+        ])
+        self.s.professores_df=pd.DataFrame([
+            {"Professor":p,"Bloqueio_Manha":False,"Bloqueio_Tarde":True,"Max_Aulas_Dia":2,"Observacoes":""}
+            for p in ["P1","P2","P3","P4"]
+        ])
+        self.s.matriz_df=pd.DataFrame([
+            {"Turma":t,"Disciplina":d,"Professor":p,"Aulas_Semana":q}
+            for t,d,p,q in [("T1","EDF","P1 / P2",2),("T2","EDF","P1 / P2",2),("T1","MAT","P3",8),("T2","POR","P4",8)]
+        ])
+        self.s.grupos_compartilhados_df=pd.DataFrame([{"Grupo":"G1","Turmas":"T1 | T2","Disciplina":"EDF","Professor":"P1 / P2","Aulas_Semana":2,"Horarios_Referencia":"","Fixar_Referencia":False}])
+        self.s.aulas_fixadas_df=pd.DataFrame([{"Turma":"T1","Disciplina":"EDF","Professor":"P1 / P2","Dia":"Terça","Horario":"07:20 - 08:10"}])
+        self.s.disponibilidade_df=pd.DataFrame([{"Professor":"P2","Dia":"Segunda","Inicio":"07:20","Fim":"08:10"}])
+
+    def solve(self,ref=None):
+        grade,msg=self.f["gerar_grade_ortools"](ref)
+        self.assertIsNotNone(grade,msg)
+        return grade,self.s["_coord_resultado_temporario"].copy()
+
+    def test_integrated_group_lock_coordination(self):
+        grade,coord=self.solve()
+        self.assertEqual(len(grade),20)
+        self.assertEqual(grade.groupby("Turma").size().to_dict(),{"T1":10,"T2":10})
+        self.assertFalse(grade.duplicated(["Turma","Dia","Horario"]).any())
+        edf=grade[grade.Disciplina=="EDF"]
+        self.assertEqual(len(edf),4)
+        self.assertEqual(edf.groupby(["Dia","Horario"]).size().tolist(),[2,2])
+        self.assertEqual(len(edf[(edf.Dia=="Terça")&(edf.Horario=="07:20 - 08:10")]),2)
+        self.assertTrue(edf[(edf.Dia=="Segunda")&(edf.Horario=="07:20 - 08:10")].empty)
+        self.assertEqual(set(coord.Professor),{"P1","P2","P3","P4"})
+        self.assertEqual(len(coord),4)
+        tm=self.f["time_to_min"]
+        for c in coord.to_dict("records"):
+            self.assertEqual(tm(c["Fim"])-tm(c["Inicio"]),50)
+            for r in grade.to_dict("records"):
+                if r["Dia"]==c["Dia"] and c["Professor"] in self.f["nomes_docentes"](r["Professor"]):
+                    a,b=map(tm,r["Horario"].split(" - "))
+                    self.assertFalse(self.f["intervals_overlap"](a,b,tm(c["Inicio"]),tm(c["Fim"])))
+            if c["Professor"]=="P2" and c["Dia"]=="Segunda":
+                self.assertFalse(self.f["intervals_overlap"](tm(c["Inicio"]),tm(c["Fim"]),440,490))
+        diag=self.f["diagnosticar_grade"](grade)
+        self.assertFalse((diag["Situação"]=="Conferir sobreposição").any())
+
+    def test_inconsistent_lock_rejected(self):
+        self.s.aulas_fixadas_df.loc[0,"Dia"]="Segunda"
+        grade,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(grade)
+        self.assertIn("fixada",msg)
+
+    def test_recalculation_preserves_feasible_reference(self):
+        grade,_=self.solve()
+        nova,_=self.solve(grade)
+        diff,iguais=self.f["comparar_grades"](grade,nova)
+        self.assertEqual(iguais,20)
+        self.assertTrue(diff.empty)
+
+    def test_missing_group_rejected(self):
+        self.s.grupos_compartilhados_df=self.s.grupos_compartilhados_df.iloc[0:0]
+        grade,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(grade)
+        self.assertIn("compartilhadas",msg)
+
+    def test_incomplete_matrix_rejected(self):
+        self.s.matriz_df.loc[2,"Aulas_Semana"]=7
+        grade,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(grade)
+        self.assertIn("Matriz incompleta",msg)
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)
