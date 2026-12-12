@@ -116,7 +116,7 @@ SCHEMAS = {
     "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
     "disponibilidade_substituicoes_df": ["Professor","Dia","Inicio","Fim","Valido_De","Valido_Ate","Observacao"],
-    "substituicoes_df": ["ID","Data","Turma","Segmento","Turno","Sala","Horario","Disciplina","Titular","Substituto","Tipo","Minutos","Motivo","Status","Responsavel","Responsavel_ID","Criado_Em","Atualizado_Em","Atualizado_Por","Revisao_Grade"],
+    "substituicoes_df": ["ID","Data","Turma","Segmento","Turno","Sala","Horario","Disciplina","Titular","Substituto","Tipo","Minutos","Motivo","Status","Responsavel","Responsavel_ID","Criado_Em","Atualizado_Em","Atualizado_Por","Revisao_Grade","Unidade_ID","Unidade","Coordenador_ID","Coordenador"],
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "coordenacao_gerada_df": ["Professor","Dia","Inicio","Fim"],
     "aulas_fixadas_df": ["Turma","Disciplina","Professor","Dia","Horario"],
@@ -1603,6 +1603,34 @@ def candidatos_substituicao(data,aula,grade,profs,matriz,disponiveis,registros,e
         elegiveis.append({"Professor":p,"Experiência na matriz": "Mesma disciplina" if mesma else "Outra disciplina","Aulas no dia após substituição":carga+1})
     return pd.DataFrame(elegiveis,columns=["Professor","Experiência na matriz","Aulas no dia após substituição"]).sort_values(["Experiência na matriz","Aulas no dia após substituição","Professor"]).reset_index(drop=True)
 
+def consultar_cadastro_unidades():
+    if not api_config():
+        return [],[]
+    inst=str(uuid.UUID(st.session_state["_workspace_loaded"]))
+    token=token_atual()
+    unidades=api_request("/rest/v1/unidades_cadastro?select=*&instituicao_id=eq."+inst+"&order=nome",token=token) or []
+    coordenadores=api_request("/rest/v1/coordenadores_cadastro?select=*&instituicao_id=eq."+inst+"&order=nome",token=token) or []
+    return unidades,coordenadores
+
+def resumo_substituicoes_docentes(profs,registros):
+    """Inclui a lista inteira de docentes, inclusive zeros e antigos nomes
+    preservados no histórico. Conta tempos de aula, não eventos de ausência."""
+    nomes={texto_celula(p) for p in profs.get("Professor",[]) if texto_celula(p)}
+    linhas=registros.to_dict("records")
+    for r in linhas:
+        for k in ("Titular","Substituto"):
+            p=texto_celula(r.get(k))
+            if p:
+                nomes.update(nomes_docentes(p))
+    saida=[]
+    for p in sorted(nomes,key=str.casefold):
+        recebidas=[r for r in linhas if texto_celula(r.get("Substituto"))==p]
+        realizadas=[r for r in recebidas if r.get("Status")=="Realizada"]
+        ausencias=[r for r in linhas if p in nomes_docentes(texto_celula(r.get("Titular"))) and r.get("Status") in ("Confirmada","Realizada")]
+        minutos=sum(int(r["Minutos"]) for r in realizadas)
+        saida.append({"Professor":p,"Confirmadas":sum(r.get("Status")=="Confirmada" for r in recebidas),"Realizadas":len(realizadas),"Canceladas":sum(r.get("Status")=="Cancelada" for r in recebidas),"Minutos realizados":minutos,"Horas realizadas":f"{minutos//60}h{minutos%60:02d}","Aulas próprias com cobertura ativa":len(ausencias)})
+    return pd.DataFrame(saida,columns=["Professor","Confirmadas","Realizadas","Canceladas","Minutos realizados","Horas realizadas","Aulas próprias com cobertura ativa"])
+
 def identidade_responsavel_substituicao():
     u=st.session_state.get("_auth",{}).get("user",{})
     uid=str(u.get("id","sessao-local"))
@@ -2314,7 +2342,7 @@ with st.sidebar:
         "Atividades e unidades":["Acompanhamentos pedagógicos","Escolinhas culturais e esportivas","Outras unidades"],
         "Substituições":["Disponibilidade para substituições","Controle de substituições","Relatórios de substituições"],
         "Consultas e relatórios":["Consulta de horários","Diagnóstico de conflitos","Validação integrada","Impressão e relatórios"],
-        "Administração":["Identidade visual","Histórico de versões"],
+        "Administração":["Unidades e coordenadores","Identidade visual","Histórico de versões"],
     }
     if not edicao_liberada:
         permitidos={"Painel geral","Consulta de horários","Validação integrada","Impressão e relatórios","Relatórios de substituições"}
@@ -2412,6 +2440,83 @@ if modulo == "Painel geral":
         st.caption("Nenhuma grade gerada nesta sessão.")
     else:
         st.dataframe(st.session_state.grade_gerada_df, hide_index=True)
+
+elif modulo == "Unidades e coordenadores":
+    st.title("Unidades e coordenadores")
+    st.caption("Cadastros institucionais. O nome da unidade pode mudar sem alterar seu identificador. Unidades planejadas não têm grade ativa nem geram cobrança.")
+    if not api_config():
+        st.info("Conecte-se ao ambiente institucional para cadastrar unidades.")
+    else:
+        try:
+            unidades,coordenadores=consultar_cadastro_unidades()
+            inst=st.session_state["_workspace_loaded"]
+            token=token_atual()
+            admin=st.session_state.get("_papel_workspace")=="admin"
+            if unidades:
+                for u in unidades:
+                    st.markdown("#### "+u["nome"])
+                    st.caption(u["apelido"]+" • "+("Grade operacional atual" if u["situacao"]=="operacional" else "Planejada — sem grade própria ativada"))
+                    equipe=[c for c in coordenadores if c["unidade_id"]==u["id"]]
+                    st.dataframe(pd.DataFrame([{"Coordenador":c["nome"],"Segmento":c["segmento"],"Turno":c["turno"],"Ativo":c["ativo"]} for c in equipe],columns=["Coordenador","Segmento","Turno","Ativo"]),hide_index=True,use_container_width=True)
+                if admin:
+                    uid=st.selectbox("Unidade para cadastrar ou editar",[u["id"] for u in unidades],format_func=lambda k:next(u["nome"] for u in unidades if u["id"]==k),key="unidade_cadastro")
+                    u=next(u for u in unidades if u["id"]==uid)
+                    with st.expander("Renomear unidade"):
+                        with st.form("renomear_unidade_"+uid):
+                            nome=st.text_input("Nome oficial",u["nome"],max_chars=180)
+                            apelido=st.text_input("Nome abreviado",u["apelido"],max_chars=80)
+                            if st.form_submit_button("Salvar nome"):
+                                if not nome.strip() or not apelido.strip():
+                                    st.error("Preencha ambos os nomes.")
+                                else:
+                                    linhas=api_request("/rest/v1/unidades_cadastro?id=eq."+uid+"&instituicao_id=eq."+inst,"PATCH",{"nome":nome.strip(),"apelido":apelido.strip()},token,"return=representation")
+                                    if not linhas:
+                                        st.error("Alteração não confirmada.")
+                                    else:
+                                        st.rerun()
+                    equipe=[c for c in coordenadores if c["unidade_id"]==uid]
+                    cid=st.selectbox("Coordenador",["novo"]+[c["id"] for c in equipe],format_func=lambda k:"Adicionar coordenador" if k=="novo" else next(c["nome"] for c in equipe if c["id"]==k),key="coord_cadastro_"+uid)
+                    c=next((c for c in equipe if c["id"]==cid),{})
+                    with st.form("coord_form_"+uid+"_"+cid):
+                        nome=st.text_input("Nome do coordenador",c.get("nome",""),max_chars=180)
+                        segmento=st.text_input("Segmento ou área de responsabilidade",c.get("segmento",""),max_chars=100)
+                        turnos=["Ambos","Manhã","Tarde","Outro"]
+                        turno=st.selectbox("Turno",turnos,index=turnos.index(c.get("turno","Ambos")))
+                        ativo=st.checkbox("Coordenador ativo",value=c.get("ativo",True))
+                        if st.form_submit_button("Salvar coordenador",type="primary"):
+                            if not nome.strip():
+                                st.error("Informe o nome.")
+                            else:
+                                corpo={"nome":nome.strip(),"segmento":segmento.strip(),"turno":turno,"ativo":ativo}
+                                if cid=="novo":
+                                    corpo.update(instituicao_id=inst,unidade_id=uid)
+                                    linhas=api_request("/rest/v1/coordenadores_cadastro","POST",corpo,token,"return=representation")
+                                else:
+                                    linhas=api_request("/rest/v1/coordenadores_cadastro?id=eq."+cid+"&instituicao_id=eq."+inst,"PATCH",corpo,token,"return=representation")
+                                if not linhas:
+                                    st.error("Gravação não confirmada.")
+                                else:
+                                    st.rerun()
+            if admin:
+                with st.expander("Cadastrar nova unidade planejada"):
+                    with st.form("nova_unidade_planejada",clear_on_submit=True):
+                        nome=st.text_input("Nome oficial",max_chars=180)
+                        apelido=st.text_input("Nome abreviado",max_chars=80)
+                        st.caption("Somente cadastro. Ativação de grade e ampliação da licença são etapas separadas.")
+                        if st.form_submit_button("Cadastrar unidade"):
+                            if not nome.strip() or not apelido.strip():
+                                st.error("Preencha ambos os nomes.")
+                            else:
+                                linhas=api_request("/rest/v1/unidades_cadastro","POST",{"instituicao_id":inst,"nome":nome.strip(),"apelido":apelido.strip()},token,"return=representation")
+                                if linhas:
+                                    st.rerun()
+                                else:
+                                    st.error("Cadastro não confirmado.")
+            else:
+                st.caption("Somente administradores podem alterar este cadastro.")
+            st.caption("O cadastro de coordenadores não cria contas, não concede acesso e não restringe permissões por unidade. O registro de autoria da gravação continua vinculado à conta autenticada.")
+        except Exception:
+            st.error("Não foi possível consultar ou gravar o cadastro. Confira a conexão, permissões e nomes duplicados.")
 
 elif modulo == "Identidade visual":
     st.subheader("🎨 Configuração Institucional White Label")
@@ -2640,6 +2745,24 @@ elif modulo == "Controle de substituições":
     grade=st.session_state.grade_gerada_df
     registros=st.session_state.substituicoes_df
     responsavel,uid=identidade_responsavel_substituicao()
+    unidade_atual=None
+    equipe=[]
+    try:
+        unidades,coordenadores=consultar_cadastro_unidades()
+        unidade_atual=next((u for u in unidades if u["situacao"]=="operacional"),None)
+        equipe=[c for c in coordenadores if unidade_atual and c["unidade_id"]==unidade_atual["id"] and c["ativo"]]
+    except Exception:
+        st.warning("Cadastro de unidades e coordenadores indisponível.")
+    coordenador=None
+    if unidade_atual:
+        st.caption("Unidade: "+unidade_atual["nome"])
+        if equipe:
+            cid=st.selectbox("Coordenador responsável pela cobertura",[""]+[c["id"] for c in equipe],format_func=lambda v:"Selecione o coordenador" if not v else next(c["nome"] for c in equipe if c["id"]==v),key="sub_coordenador")
+            coordenador=next((c for c in equipe if c["id"]==cid),None)
+        else:
+            st.warning("Cadastre um coordenador ativo nesta unidade antes de confirmar substituições.")
+    elif api_config():
+        st.warning("Unidade operacional ainda não identificada. Não será possível confirmar coberturas.")
     if grade.empty:
         st.info("Publique a grade regular antes de registrar substituições. Nenhuma cobertura será registrada sobre referência histórica ou prévia.")
     else:
@@ -2675,11 +2798,11 @@ elif modulo == "Controle de substituições":
                             tipo=st.radio("Tipo de cobertura",["Aula da disciplina","Atividade supervisionada"] if mesma else ["Atividade supervisionada"],key="sub_tipo")
                             motivo=st.selectbox("Motivo administrativo",["Ausência","Licença","Formação","Compromisso institucional","Outro"],key="sub_motivo")
                             st.caption("Não registre diagnóstico, CID ou informação médica. A atuação na matriz não comprova habilitação profissional.")
-                            confirmar=st.checkbox("Confirmei a disponibilidade com o professor, sua habilitação quando necessária e os demais compromissos.",key="sub_confirma_"+str(data)+"_"+titular+"_"+turma+"_"+aula["Horario"]+"_"+p)
-                            if st.button("Confirmar substituição",disabled=not confirmar,type="primary"):
+                            confirmar=st.checkbox("Confirmei a disponibilidade com o professor, sua habilitação quando necessária e os demais compromissos.",key="sub_confirma_"+str(data)+"_"+titular+"_"+turma+"_"+aula["Horario"]+"_"+p+"_"+str((coordenador or {}).get("id","")))
+                            if st.button("Confirmar substituição",disabled=not confirmar or (api_config() and not coordenador),type="primary"):
                                 a,b=ler_intervalo(*aula["Horario"].split(" - ",1))
                                 agora=pd.Timestamp.now(tz="UTC").isoformat()
-                                linha={"ID":str(uuid.uuid4()),"Data":data.isoformat(),"Turma":turma,"Segmento":aula["Segmento"],"Turno":aula["Turno"],"Sala":aula["Sala"],"Horario":aula["Horario"],"Disciplina":aula["Disciplina"],"Titular":aula["Professor"],"Substituto":p,"Tipo":tipo,"Minutos":b-a,"Motivo":motivo,"Status":"Confirmada","Responsavel":responsavel,"Responsavel_ID":uid,"Criado_Em":agora,"Atualizado_Em":agora,"Atualizado_Por":responsavel,"Revisao_Grade":st.session_state.get("_rev",0)}
+                                linha={"ID":str(uuid.uuid4()),"Data":data.isoformat(),"Turma":turma,"Segmento":aula["Segmento"],"Turno":aula["Turno"],"Sala":aula["Sala"],"Horario":aula["Horario"],"Disciplina":aula["Disciplina"],"Titular":aula["Professor"],"Substituto":p,"Tipo":tipo,"Minutos":b-a,"Motivo":motivo,"Status":"Confirmada","Responsavel":responsavel,"Responsavel_ID":uid,"Criado_Em":agora,"Atualizado_Em":agora,"Atualizado_Por":responsavel,"Revisao_Grade":st.session_state.get("_rev",0),"Unidade_ID":(unidade_atual or {}).get("id",""),"Unidade":(unidade_atual or {}).get("nome",""),"Coordenador_ID":(coordenador or {}).get("id",""),"Coordenador":(coordenador or {}).get("nome","")}
                                 if salvar_cadastro_substituicao("substituicoes_df",pd.concat([registros,pd.DataFrame([linha])],ignore_index=True)):
                                     st.session_state["_aviso_sub"]="Substituição confirmada. Grade regular preservada."
                                     st.rerun()
@@ -2709,7 +2832,7 @@ elif modulo == "Controle de substituições":
 
 elif modulo == "Relatórios de substituições":
     st.title("Relatórios de substituições")
-    st.caption("Relatório gerencial por responsável, período e situação. Tempos confirmados não equivalem a horas realizadas ou valores de folha de pagamento.")
+    st.caption("Relatório nominal de todos os professores cadastrados na grade atual, inclusive zero substituições. Tempos confirmados não equivalem a horas realizadas ou valores de folha de pagamento.")
     df=st.session_state.substituicoes_df.copy()
     nome,uid=identidade_responsavel_substituicao()
     if st.session_state.get("_papel_workspace")!="admin":
@@ -2725,6 +2848,21 @@ elif modulo == "Relatórios de substituições":
         resp=st.selectbox("Responsável",["Todos"]+sorted(df.Responsavel.dropna().astype(str).unique()),key="sub_rel_resp")
         if resp!="Todos":
             df=df[df.Responsavel==resp]
+        try:
+            unidades,coordenadores=consultar_cadastro_unidades()
+        except Exception:
+            unidades,coordenadores=[],[]
+        operacional=next((u for u in unidades if u["situacao"]=="operacional"),None)
+        if operacional:
+            st.caption("Corpo docente: "+operacional["nome"]+" (as demais unidades ainda não têm cadastro docente integrado).")
+        opcoes={c["id"]:c["nome"] for c in coordenadores if operacional and c["unidade_id"]==operacional["id"]}
+        for r in df.to_dict("records"):
+            cid=texto_celula(r.get("Coordenador_ID"))
+            if cid and cid not in opcoes:
+                opcoes[cid]=texto_celula(r.get("Coordenador")) or "Coordenador anterior"
+        filtro_coord=st.selectbox("Coordenador pedagógico",["Todos"]+list(opcoes),format_func=lambda k:"Todos" if k=="Todos" else opcoes[k],key="sub_rel_coord")
+        if filtro_coord!="Todos":
+            df=df[df.Coordenador_ID==filtro_coord]
         turnos=st.multiselect("Turnos",["Manhã","Tarde"],default=["Manhã","Tarde"],key="sub_rel_turno")
         df=df[df.Turno.isin(turnos)]
         status=st.multiselect("Situação",["Confirmada","Realizada","Cancelada"],default=["Confirmada","Realizada","Cancelada"],key="sub_rel_status")
@@ -2735,11 +2873,14 @@ elif modulo == "Relatórios de substituições":
         c[1].metric("Realizadas",len(realizadas))
         c[2].metric("Minutos realizados",int(pd.to_numeric(realizadas.Minutos,errors="coerce").fillna(0).sum()))
         detalhe=df.drop(columns=["Responsavel_ID"],errors="ignore")
-        resumo=realizadas.groupby(["Substituto","Responsavel"],dropna=False).agg(Tempos=("ID","size"),Minutos=("Minutos","sum")).reset_index()
-        st.dataframe(detalhe,hide_index=True,use_container_width=True)
-        st.subheader("Coberturas realizadas por professor e responsável")
+        resumo=resumo_substituicoes_docentes(st.session_state.professores_df,df)
+        st.subheader("Todos os professores — resumo nominal")
+        st.caption("Aulas próprias com cobertura ativa = aulas do titular com cobertura confirmada ou realizada. Realizadas = tempos assumidos como substituto.")
         st.dataframe(resumo,hide_index=True,use_container_width=True)
-        st.download_button("Baixar relatório do período (Excel)",gerar_excel_bytes({"Substituicoes":detalhe,"Realizadas":resumo}),file_name=f"substituicoes_{inicio}_{fim}.xlsx")
+        st.subheader("Detalhamento das substituições")
+        st.dataframe(detalhe.drop(columns=["Unidade_ID","Coordenador_ID"],errors="ignore"),hide_index=True,use_container_width=True)
+        por_coord=realizadas.groupby(["Coordenador","Substituto","Responsavel"],dropna=False).agg(Tempos=("ID","size"),Minutos=("Minutos","sum")).reset_index()
+        st.download_button("Baixar relatório do período (Excel)",gerar_excel_bytes({"Professores":resumo,"Substituicoes":detalhe.drop(columns=["Unidade_ID","Coordenador_ID"],errors="ignore"),"Por coordenador":por_coord}),file_name=f"substituicoes_{inicio}_{fim}.xlsx")
 
 elif modulo == "Acompanhamentos pedagógicos":
     st.title("Acompanhamento pedagógico")
