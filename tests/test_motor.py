@@ -24,7 +24,7 @@ NAMES = {
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos", "quadro_vinculos_docentes", "comparar_regular_acompanhamento", "custo_proximidade_acompanhamento",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
-    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos", "data_calendario", "validar_periodo_calendario", "validar_eventos_calendario", "calendario_da_unidade", "resumo_dias_calendario",
+    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "substituicao_hora_aula_valida", "montar_tempos_aula", "redimensionar_tempos_aula", "segmento_remuneracao", "resumo_substituicoes_segmentos", "data_calendario", "validar_periodo_calendario", "validar_eventos_calendario", "calendario_da_unidade", "resumo_dias_calendario",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -169,6 +169,34 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validar(pd.DataFrame([{"Data":"2027-02-01","Evento":"Evento","Suspender_Aulas":""}]))
 
+    def test_configurable_school_lesson_duration_and_count(self):
+        montar=self.f["montar_tempos_aula"]
+        tempos=montar("07:00",60,4,{2:20})
+        self.assertEqual(len(tempos),4)
+        self.assertEqual(tempos[2]["inicio"],"09:20")
+        self.assertEqual(tempos[-1]["fim"],"11:20")
+        novo=self.f["redimensionar_tempos_aula"](tempos,45)
+        self.assertEqual(novo[2]["inicio"],"08:50")
+        self.assertEqual(novo[-1]["fim"],"10:20")
+        with self.assertRaises(ValueError):
+            montar("23:30",60,2)
+        with self.assertRaises(ValueError):
+            montar("07:00",0,4)
+        with self.assertRaises(ValueError):
+            montar("07:00",60,4,{4:20})
+
+    def test_substitution_preserves_original_duration(self):
+        f=self.f["substituicao_hora_aula_valida"]
+        self.assertTrue(f({"Minutos":50}))
+        self.assertTrue(f({"Minutos":60,"Minutos_Hora_Aula":60}))
+        self.assertTrue(f({"Minutos":45,"Minutos_Hora_Aula":45}))
+        self.assertFalse(f({"Minutos":40,"Minutos_Hora_Aula":60}))
+        self.assertFalse(f({"Minutos":60}))
+        reg=pd.DataFrame([{"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":60,"Minutos_Hora_Aula":60,"Segmento":"Fund I Manhã"}])
+        r=self.f["resumo_substituicoes_docentes"](pd.DataFrame({"Professor":["P1","P2"]}),reg).set_index("Professor")
+        self.assertEqual(r.loc["P2","Fund. I (h/a)"],1)
+        self.assertEqual(r.loc["P2","Total h/a"],1)
+
     def test_segment_of_covered_class_and_fifty_minute_units(self):
         profs=pd.DataFrame({"Professor":["P1","P2","P3"]})
         reg=pd.DataFrame([
@@ -183,13 +211,13 @@ class EngineTests(unittest.TestCase):
         r=self.f["resumo_substituicoes_docentes"](profs,reg).set_index("Professor")
         self.assertEqual(r.loc["P2","Fund. II (h/a)"],2)
         self.assertEqual(r.loc["P2","Médio (h/a)"],1)
-        self.assertEqual(r.loc["P2","Total h/a de 50 min"],3)
+        self.assertEqual(r.loc["P2","Total h/a"],3)
         self.assertEqual(r.loc["P2","Conferir antes da folha"],2)
         self.assertEqual(r.loc["P2","Minutos realizados"],240)
-        self.assertEqual(r.loc["P3","Total h/a de 50 min"],0)
+        self.assertEqual(r.loc["P3","Total h/a"],0)
         detalhe=self.f["resumo_substituicoes_segmentos"](profs,reg)
         seg=detalhe[detalhe.Professor=="P2"].set_index("Segmento")
-        self.assertEqual(seg.loc["Ensino Fundamental II","Horas-aula de 50 min"],2)
+        self.assertEqual(seg.loc["Ensino Fundamental II","Horas-aula"],2)
         self.assertEqual(seg.loc["Ensino Médio","Conferir antes da folha"],1)
         self.assertEqual(seg.loc["Segmento a conferir","Conferir antes da folha"],1)
         self.assertEqual(self.f["segmento_remuneracao"]("Fund I Manhã"),"Ensino Fundamental I")
