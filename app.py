@@ -110,6 +110,7 @@ SCHEMAS = {
     "coordenacao_df": ["Professor","Dia","Inicio","Fim"],
     "grade_gerada_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "grade_historica_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
+    "grupos_compartilhados_df": ["Grupo","Turmas","Disciplina","Professor","Aulas_Semana","Horarios_Referencia","Fixar_Referencia"],
 }
 def horarios_configurados():
     return st.session_state.get("horarios_segmentos", SLOTS_DEFINICAO)
@@ -180,6 +181,7 @@ def serializar_estado_json():
         "inscritos_escolinhas_df": st.session_state.inscritos_escolinhas_df.to_dict(orient="records"),
         "grade_gerada_df": st.session_state.grade_gerada_df.to_dict(orient="records"),
         "grade_historica_df": st.session_state.grade_historica_df.to_dict(orient="records"),
+        "grupos_compartilhados_df": st.session_state.grupos_compartilhados_df.to_dict(orient="records"),
         "ultima_geracao": st.session_state.ultima_geracao,
         "regras": st.session_state.regras,
         "conciliacao_docentes": st.session_state.conciliacao_docentes,
@@ -198,6 +200,8 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
+    if "grupos_compartilhados_df" not in data:
+        st.session_state.grupos_compartilhados_df = pd.DataFrame(columns=SCHEMAS["grupos_compartilhados_df"])
     for key in SCHEMAS:
         if key in data and isinstance(data[key], list):
             st.session_state[key] = pd.DataFrame(data[key]).reindex(columns=list(dict.fromkeys(SCHEMAS[key] + list(pd.DataFrame(data[key]).columns)))) if data[key] else pd.DataFrame(columns=SCHEMAS[key])
@@ -623,6 +627,61 @@ def calcular_carga_total_professores():
         })
     return pd.DataFrame(lista)
 
+def nomes_docentes(valor):
+    return tuple(sorted(set(n.strip() for n in str(valor).split("/") if n.strip())))
+
+def validar_grupos_compartilhados(matriz, grupos, slots_por_turma):
+    # Um grupo possui uma linha curricular por turma. Cada encontro ocupa todos
+    # os professores do grupo, sem multiplicar a carga pelo número de turmas.
+    por_linha = {}
+    configuracoes = {}
+    compartilhadas = {i for i,r in matriz.iterrows() if len(nomes_docentes(r["Professor"]))>1}
+    for _,g in grupos.iterrows():
+        grupo = str(g["Grupo"]).strip()
+        turmas = [t.strip() for t in str(g["Turmas"]).split("|") if t.strip()]
+        profs = nomes_docentes(g["Professor"])
+        try:
+            qtd = int(g["Aulas_Semana"])
+            if float(g["Aulas_Semana"]) != qtd or qtd<=0:
+                raise ValueError()
+        except (TypeError,ValueError,OverflowError):
+            raise ValueError("Carga semanal inválida no grupo "+grupo)
+        if not grupo or grupo in configuracoes or not turmas or len(turmas)!=len(set(turmas)) or len(profs)<2:
+            raise ValueError("Identificação, turmas ou docentes inválidos no grupo "+grupo)
+        indices = []
+        for turma in turmas:
+            linhas = [i for i,r in matriz.iterrows() if r["Turma"]==turma and r["Disciplina"]==g["Disciplina"] and nomes_docentes(r["Professor"])==profs]
+            if len(linhas)!=1 or linhas[0] in por_linha or turma not in slots_por_turma:
+                raise ValueError("Vínculo curricular ausente, duplicado ou ambíguo no grupo "+grupo+": "+turma)
+            i = linhas[0]
+            if int(matriz.loc[i,"Aulas_Semana"])!=qtd:
+                raise ValueError("Carga incompatível no grupo "+grupo)
+            indices.append(i)
+            por_linha[i] = grupo
+        conjuntos = [{(sl["Dia"],sl["Min_Ini"],sl["Min_Fim"]) for sl in slots_por_turma[t]} for t in turmas]
+        comuns = set.intersection(*conjuntos)
+        fixar = str(g.get("Fixar_Referencia",False)).strip().lower() in ("true","1","sim")
+        if fixar:
+            fixos = set()
+            for item in str(g.get("Horarios_Referencia","")).split(";"):
+                if not item.strip():
+                    continue
+                try:
+                    dia,hor = item.strip().split("|",1)
+                    ini,fim = hor.strip().split(" - ",1)
+                    fixos.add((dia.strip(),time_to_min(ini.strip()),time_to_min(fim.strip())))
+                except (ValueError,TypeError):
+                    raise ValueError("Horário de referência inválido: "+grupo)
+            if len(fixos)!=qtd or not fixos.issubset(comuns):
+                raise ValueError("Horários fixados incompatíveis: "+grupo)
+            comuns = fixos
+        if len(comuns)<qtd:
+            raise ValueError("Horários comuns insuficientes: "+grupo)
+        configuracoes[grupo] = (indices,comuns)
+    if set(por_linha)!=compartilhadas:
+        raise ValueError("Cadastre todos os vínculos com múltiplos docentes em Aulas compartilhadas.")
+    return por_linha,configuracoes
+
 def gerar_grade_ortools():
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
@@ -647,9 +706,8 @@ def gerar_grade_ortools():
         return None, "Existem turmas ou professores duplicados."
     if not set(matriz_df["Turma"]).issubset(set(turmas_df["Turma"])):
         return None, "A matriz contém turmas não cadastradas."
-    if matriz_df["Professor"].astype(str).str.contains("/",regex=False).any():
-        return None, "A matriz contém aulas compartilhadas. A geração oficial fica bloqueada até que o motor modele os agrupamentos e disponibilidades individuais, sem separar ou duplicar as aulas."
-    if not set(matriz_df["Professor"]).issubset(set(profs_df.index)):
+    docentes_matriz = {p for valor in matriz_df["Professor"] for p in nomes_docentes(valor)}
+    if not docentes_matriz.issubset(set(profs_df.index)):
         return None, "A matriz contém professores não cadastrados."
     if not set(turmas_df["Segmento"]).issubset(horarios_configurados()):
         return None, "Há segmentos sem definição de horários."
@@ -672,6 +730,10 @@ def gerar_grade_ortools():
         if carga != len(slots):
             return None, f"Matriz incompleta ou excedente: {turma} possui {len(slots)} tempos e {carga} aulas cadastradas."
 
+    try:
+        grupos_linha, grupos_cfg = validar_grupos_compartilhados(matriz_df,st.session_state.grupos_compartilhados_df,slots_por_turma)
+    except ValueError as e:
+        return None,str(e)
     compromissos_prof = {p: [] for p in profs_df.index}
     for _, r in plantoes_df.iterrows():
         p = r["Professor"]
@@ -696,15 +758,20 @@ def gerar_grade_ortools():
             if chave == "coordenacao_df":
                 if any(d == dia and intervals_overlap(ini, fim, a, b) for d,a,b in compromissos_prof[p]):
                     return None, f"Coordenação em conflito: {p}, {dia}."
-                coord_min[p] += fim - ini
+                coord_min[p] = max(coord_min[p],fim - ini)
             compromissos_prof[p].append((dia, ini, fim))
     exigido = int(st.session_state.regras["coordenacao_min"])
-    faltam = [p for p in set(matriz_df["Professor"]) if coord_min[p] < exigido]
+    faltam = [p for p in docentes_matriz if coord_min[p] < exigido]
     if faltam:
         return None, "Coordenação semanal insuficiente: " + ", ".join(sorted(faltam))
     x = {}
     carga_disciplina = matriz_df.assign(_carga=cargas).groupby(["Turma","Disciplina"])["_carga"].sum().to_dict()
-    carga_professor = matriz_df.assign(_carga=cargas).groupby("Professor")["_carga"].sum().to_dict()
+    carga_professor = {p:0 for p in docentes_matriz}
+    for i,r in matriz_df.iterrows():
+        grupo = grupos_linha.get(i)
+        if grupo is None or i==grupos_cfg[grupo][0][0]:
+            for p in nomes_docentes(r["Professor"]):
+                carga_professor[p] += int(r["Aulas_Semana"])
     por_disciplina_dia = {}
     objetivo_calendario = []
     objetivo_preferencias = []
@@ -735,6 +802,9 @@ def gerar_grade_ortools():
     for m_idx, m_row in matriz_df.iterrows():
         turma = m_row["Turma"]
         prof = m_row["Professor"]
+        profs = nomes_docentes(prof)
+        grupo = grupos_linha.get(m_idx)
+        principal = grupo is None or m_idx==grupos_cfg[grupo][0][0]
         qtd_aulas = int(m_row["Aulas_Semana"])
         if turma not in slots_por_turma or qtd_aulas <= 0:
             continue
@@ -743,38 +813,51 @@ def gerar_grade_ortools():
         vars_desta_linha = []
 
         for s_idx, slot in enumerate(t_slots):
-            if prof in profs_df.index:
-                if slot["Turno"] == "Manhã" and profs_df.loc[prof, "Bloqueio_Manha"]:
-                    continue
-                if slot["Turno"] == "Tarde" and profs_df.loc[prof, "Bloqueio_Tarde"]:
-                    continue
-
-            choque_fixo = False
-            for (c_dia, c_ini, c_fim) in compromissos_prof.get(prof, []):
-                if c_dia == slot["Dia"] and intervals_overlap(slot["Min_Ini"], slot["Min_Fim"], c_ini, c_fim):
-                    choque_fixo = True
-                    break
-            if choque_fixo:
+            chave_tempo = (slot["Dia"],slot["Min_Ini"],slot["Min_Fim"])
+            if grupo is not None and chave_tempo not in grupos_cfg[grupo][1]:
+                continue
+            if any(bool(profs_df.loc[p,"Bloqueio_Manha" if slot["Turno"]=="Manhã" else "Bloqueio_Tarde"]) for p in profs):
+                continue
+            if any(c_dia==slot["Dia"] and intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],c_ini,c_fim) for p in profs for c_dia,c_ini,c_fim in compromissos_prof[p]):
                 continue
 
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
             x[(m_idx, s_idx)] = var
-            for dia_p, ini_p, fim_p, peso_p in preferencias[prof]:
-                if dia_p == slot["Dia"] and intervals_overlap(ini_p,fim_p,slot["Min_Ini"],slot["Min_Fim"]):
-                    objetivo_preferencias.append(peso_p * var)
+            if principal:
+                for p in profs:
+                    for dia_p, ini_p, fim_p, peso_p in preferencias[p]:
+                        if dia_p == slot["Dia"] and intervals_overlap(ini_p,fim_p,slot["Min_Ini"],slot["Min_Fim"]):
+                            objetivo_preferencias.append(peso_p * var)
             vars_desta_linha.append(var)
             por_disciplina_dia.setdefault((turma, m_row["Disciplina"], slot["Dia"]), []).append(var)
-            if carga_disciplina[(turma,m_row["Disciplina"])] == 1 or carga_professor[prof] == 1:
+            if carga_disciplina[(turma,m_row["Disciplina"])] == 1 or (principal and any(carga_professor[p]==1 for p in profs)):
                 objetivo_calendario.append(perdas[slot["Dia"]] * var)
 
             alocacoes_por_turma_slot.setdefault((turma, s_idx), []).append(var)
             alocacoes_por_sala.setdefault((slot["Sala"], slot["Dia"]), []).append((slot, var))
-            if prof in alocacoes_por_prof:
-                alocacoes_por_prof[prof].append((slot, var))
+            if principal:
+                for p in profs:
+                    alocacoes_por_prof[p].append((slot,var))
 
         if len(vars_desta_linha) < qtd_aulas:
             return None, f"Impossível alocar {m_row['Disciplina']} ({prof}) na {turma}: precisa de {qtd_aulas} aulas, mas só há {len(vars_desta_linha)} horários livres compatíveis."
         model.Add(sum(vars_desta_linha) == qtd_aulas)
+
+    # Sincroniza todos os participantes de um grupo por dia e minuto exatos.
+    for grupo,(indices,comuns) in grupos_cfg.items():
+        por_indice = {}
+        for i in indices:
+            turma = matriz_df.loc[i,"Turma"]
+            por_indice[i] = {(sl["Dia"],sl["Min_Ini"],sl["Min_Fim"]):x[(i,j)] for j,sl in enumerate(slots_por_turma[turma]) if (i,j) in x}
+        for tempo in comuns:
+            vs = [por_indice[i].get(tempo) for i in indices]
+            presentes = [v for v in vs if v is not None]
+            if len(presentes)!=len(indices):
+                for v in presentes:
+                    model.Add(v==0)
+            elif presentes:
+                for v in presentes[1:]:
+                    model.Add(v==presentes[0])
 
     for (turma, s_idx), v_list in alocacoes_por_turma_slot.items():
         model.Add(sum(v_list) <= 1)
@@ -1039,6 +1122,7 @@ with st.sidebar:
             "Importação de cadastros",
             "Análise da grade histórica",
             "Diagnóstico de conflitos",
+            "Aulas compartilhadas",
             "Turmas e salas físicas",
             "Professores e carga horária",
             "Regras e disponibilidade",
@@ -1524,6 +1608,25 @@ elif modulo == "Análise da grade histórica":
             st.caption("Aulas compartilhadas e nomes sem cadastro individual precisam de validação antes da geração.")
         st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes,"Previa nova matriz":matriz_previa,"Atribuicoes por turno":regras_turno}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+elif modulo == "Aulas compartilhadas":
+    st.title("Aulas compartilhadas")
+    st.caption("Cada grupo sincroniza as turmas indicadas e ocupa todos os docentes individuais uma única vez por encontro.")
+    st.caption("Separe turmas com | e docentes com /. Horários de referência: Dia|HH:MM - HH:MM; Dia|HH:MM - HH:MM. Marque Fixar_Referencia somente após confirmar os horários.")
+    atual = st.session_state.grupos_compartilhados_df
+    editado = st.data_editor(atual,num_rows="dynamic",hide_index=True,use_container_width=True,key="editar_grupos_compartilhados",column_config={"Aulas_Semana":st.column_config.NumberColumn("Aulas/semana",min_value=1,step=1),"Fixar_Referencia":st.column_config.CheckboxColumn("Fixar horários")})
+    if st.button("Validar e salvar agrupamentos",key="salvar_grupos_compartilhados"):
+        try:
+            slots = {r["Turma"]:obter_slots_ativos_turma(r) for _,r in st.session_state.turmas_df.iterrows()}
+            validar_grupos_compartilhados(st.session_state.matriz_df,editado,slots)
+            st.session_state.grupos_compartilhados_df = editado.copy()
+            ok,msg = salvar_em_disco()
+            if ok:
+                st.success(msg)
+        except (ValueError,KeyError,TypeError) as e:
+            st.error(str(e))
+    if not atual.empty:
+        st.download_button("Baixar agrupamentos (.xlsx)",gerar_excel_bytes({"Agrupamentos":atual}),file_name="aulas_compartilhadas.xlsx")
+
 elif modulo == "Diagnóstico de conflitos":
     st.title("Diagnóstico de conflitos")
     st.caption("Consulta não destrutiva por sobreposição real de minutos. Analisa uma grade regular por vez, sem misturar períodos.")
@@ -1557,7 +1660,7 @@ elif modulo == "Geração da grade regular":
     st.markdown("#### 1. Matriz de Aulas por Turma e Professor")
     st.caption("Adicione ou edite as disciplinas e a quantidade de aulas semanais de cada turma.")
     if st.session_state.matriz_df["Professor"].astype(str).str.contains("/",regex=False).any():
-        st.info("Matriz de referência com aulas compartilhadas. As duplas são preservadas; a geração oficial ainda não está habilitada para esses agrupamentos.")
+        st.info("Matriz com aulas compartilhadas. Configure os agrupamentos e os horários específicos em Aulas compartilhadas. A geração também exige coordenação e demais restrições válidas.")
     matriz_editada = st.data_editor(
         st.session_state.matriz_df,
         num_rows="dynamic",
@@ -1865,7 +1968,7 @@ elif modulo == "Histórico de versões":
                         pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
                         if pendente:
                             st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
-                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k!="grupos_compartilhados_df") and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
                         if not completa:
                             st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
                         confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
