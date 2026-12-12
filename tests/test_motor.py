@@ -1,5 +1,6 @@
 """Regression tests for the real app.py solver, without loading UI or school data."""
 import ast
+from datetime import datetime
 import json
 import hashlib
 import pathlib
@@ -23,7 +24,7 @@ NAMES = {
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
-    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos",
+    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos", "data_calendario", "validar_periodo_calendario", "validar_eventos_calendario", "calendario_da_unidade", "resumo_dias_calendario",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -41,7 +42,7 @@ def load_engine():
         or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in CONSTANTS for t in n.targets))
     ]
     st = types.SimpleNamespace(session_state=State())
-    ns = {"pd":pd, "cp_model":cp_model, "st":st, "re":re, "json":json, "hashlib":hashlib}
+    ns = {"pd":pd, "datetime":datetime, "cp_model":cp_model, "st":st, "re":re, "json":json, "hashlib":hashlib}
     exec(compile(ast.Module(body=body,type_ignores=[]),"app_engine","exec"),ns)
     assert NAMES <= ns.keys()
     return ns,st.session_state
@@ -136,6 +137,37 @@ class EngineTests(unittest.TestCase):
         disponiveis.loc[0,"Valido_De"]="2027-02-01"
         self.s.disponibilidade_df=pd.DataFrame([{"Professor":"P5","Dia":"Segunda","Inicio":"07:00","Fim":"12:00"}])
         self.assertTrue(candidatos().empty)
+
+    def test_calendars_are_independent_and_weekdays_counted_once(self):
+        validar=self.f["validar_eventos_calendario"]
+        sede={"id":"sede","situacao":"operacional"}
+        nucleo={"id":"nucleo","situacao":"planejada"}
+        social={"id":"social","situacao":"planejada"}
+        periodo=self.f["validar_periodo_calendario"]("01/02/2027","05/02/2027")
+        eventos=validar(pd.DataFrame([
+            {"Data":"01/02/2027","Evento":"Feriado","Suspender_Aulas":"Sim"},
+            {"Data":"2027-02-01","Evento":"Recesso","Suspender_Aulas":"Sim"},
+            {"Data":"02/02/2027","Evento":"Reunião","Suspender_Aulas":"Não"},
+        ]))
+        outro=validar(pd.DataFrame([{"Data":"2027-02-03","Evento":"Recesso","Suspender_Aulas":"Sim"}]))
+        mapa={"nucleo":{"periodo":periodo,"eventos":outro.to_dict("records")}}
+        cal=self.f["calendario_da_unidade"]
+        resumo=self.f["resumo_dias_calendario"]
+        p,e=cal(sede,periodo,eventos,mapa)
+        self.assertEqual(resumo(p,e)["Dias disponíveis"].sum(),4)
+        self.assertEqual(resumo(p,e).iloc[0]["Suspensões"],1)
+        p,e=cal(nucleo,periodo,eventos,mapa)
+        self.assertEqual(resumo(p,e).iloc[2]["Suspensões"],1)
+        self.assertEqual(resumo(p,e).iloc[0]["Suspensões"],0)
+        p,e=cal(social,periodo,eventos,mapa)
+        self.assertTrue(e.empty)
+        self.assertTrue(resumo(p,e).empty)
+        with self.assertRaises(ValueError):
+            self.f["validar_periodo_calendario"]("2027-02-05","2027-02-01")
+        with self.assertRaises(ValueError):
+            validar(pd.DataFrame([{"Data":"31/02/2027","Evento":"Inválido","Suspender_Aulas":"Sim"}]))
+        with self.assertRaises(ValueError):
+            validar(pd.DataFrame([{"Data":"2027-02-01","Evento":"Evento","Suspender_Aulas":""}]))
 
     def test_segment_of_covered_class_and_fifty_minute_units(self):
         profs=pd.DataFrame({"Professor":["P1","P2","P3"]})
