@@ -783,13 +783,45 @@ def conflito_coordenacao(slot,dia,turno,ini,fim,intervalo):
         return slot["Min_Ini"]-fim<intervalo
     return ini-slot["Min_Fim"]<intervalo
 
-def gerar_grade_ortools():
+def chave_horario_grade(r):
+    return (str(r["Turma"]).strip(),str(r["Dia"]).strip(),str(r["Horario"]).strip())
+
+def assinatura_aula(r):
+    return (str(r["Disciplina"]).strip(),nomes_docentes(r["Professor"]),str(r["Sala"]).strip())
+
+def indexar_grade_comparacao(df):
+    resultado = {}
+    for r in df.to_dict("records"):
+        chave = chave_horario_grade(r)
+        if chave in resultado:
+            raise ValueError("A grade de referência possui mais de uma aula no mesmo horário da turma.")
+        resultado[chave] = assinatura_aula(r)
+    return resultado
+
+def comparar_grades(antes,depois):
+    a,b = indexar_grade_comparacao(antes),indexar_grade_comparacao(depois)
+    linhas = []
+    for turma,dia,hor in sorted(set(a)|set(b),key=lambda k:(k[0],DIAS_SEMANA.index(k[1]) if k[1] in DIAS_SEMANA else 99,k[2])):
+        x,y = a.get((turma,dia,hor)),b.get((turma,dia,hor))
+        if x==y:
+            continue
+        tipo = "Novo horário" if x is None else "Horário removido" if y is None else "Disciplina alterada" if x[0]!=y[0] else "Professor ou sala alterados"
+        linhas.append({"Turma":turma,"Dia":dia,"Horario":hor,"Disciplina antes":x[0] if x else "","Professor antes":" / ".join(x[1]) if x else "","Sala antes":x[2] if x else "","Disciplina depois":y[0] if y else "","Professor depois":" / ".join(y[1]) if y else "","Sala depois":y[2] if y else "","Tipo":tipo})
+    return pd.DataFrame(linhas,columns=["Turma","Dia","Horario","Disciplina antes","Professor antes","Sala antes","Disciplina depois","Professor depois","Sala depois","Tipo"]),sum(a[k]==b[k] for k in set(a)&set(b))
+
+def gerar_grade_ortools(referencia=None):
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
         return None, "Preencha turmas, professores e matriz curricular antes de gerar."
     model = cp_model.CpModel()
+    try:
+        referencia_indexada = indexar_grade_comparacao(referencia) if referencia is not None else {}
+    except ValueError as e:
+        return None,str(e)
+    manter_disciplina = []
+    manter_exata = []
     turmas_df = st.session_state.turmas_df
-    matriz_df = st.session_state.matriz_df
+    matriz_df = st.session_state.matriz_df.reset_index(drop=True)
     profs_df = st.session_state.professores_df.set_index("Professor")
     plantoes_df = st.session_state.plantoes_df
     escolinhas_df = st.session_state.escolinhas_df
@@ -945,6 +977,11 @@ def gerar_grade_ortools():
 
             var = model.NewBoolVar(f"x_{m_idx}_{s_idx}")
             x[(m_idx, s_idx)] = var
+            anterior = referencia_indexada.get((str(turma).strip(),str(slot["Dia"]).strip(),slot["Inicio"]+" - "+slot["Fim"]))
+            if anterior is not None and anterior[0]==str(m_row["Disciplina"]).strip():
+                manter_disciplina.append(var)
+                if anterior[1]==profs and anterior[2]==str(slot["Sala"]).strip():
+                    manter_exata.append(var)
             if principal:
                 for p in profs:
                     for dia_p, ini_p, fim_p, peso_p in preferencias[p]:
@@ -1084,9 +1121,18 @@ def gerar_grade_ortools():
                     model.Add(janela == ultimo-primeiro-sum((sl["Min_Fim"]-sl["Min_Ini"])*v for sl,v in pares)).OnlyEnforceIf(ativo)
                     model.Add(janela == 0).OnlyEnforceIf(ativo.Not())
                     objetivo_janelas.append(janela)
-    model.Minimize(50*sum(objetivo_calendario) + 50*sum(objetivo_preferencias) + peso_janela*sum(objetivo_janelas) + 100*sum(objetivo_dias_coord))
+    custo_secundario = 50*sum(objetivo_calendario) + 50*sum(objetivo_preferencias) + peso_janela*sum(objetivo_janelas) + 100*sum(objetivo_dias_coord)
+    if referencia_indexada:
+        # Limites superiores conservadores garantem prioridade lexicográfica:
+        # disciplina no mesmo horário, depois professor/sala, depois preferências.
+        teto = 50*len(objetivo_calendario)*max(perdas.values(),default=0)+250*len(objetivo_preferencias)+1440*abs(peso_janela)*len(objetivo_janelas)+100*len(objetivo_dias_coord)
+        peso_exato = teto+1
+        peso_disc = (len(referencia_indexada)+1)*peso_exato
+        model.Minimize(custo_secundario-peso_exato*sum(manter_exata)-peso_disc*sum(manter_disciplina))
+    else:
+        model.Minimize(custo_secundario)
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 15.0
+    solver.parameters.max_time_in_seconds = 30.0 if referencia_indexada else 15.0
     status = solver.Solve(model)
 
     if status == cp_model.UNKNOWN:
@@ -1918,29 +1964,73 @@ elif modulo == "Geração da grade regular":
         st.success(f"Matriz curricular salva! ({msg_s})")
 
     st.divider()
-    st.markdown("#### 2. Trava de Segurança do Motor de Cálculo")
-    st.warning("🔒 **Proteção Ativa:** O sistema nunca recalcula a grade automaticamente ao abrir ou navegar pelas abas. Para gerar ou sobrescrever a grade oficial, marque a confirmação abaixo e clique no botão.")
-
-    st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais cadastradas, além dos agrupamentos fixados. O motor deve respeitá-las ou não gerar nova grade.")
-    confirmar_calculo = st.checkbox("Confirmo que desejo executar o motor matemático e substituir a grade atual.")
-
-    if st.button("🚀 Gerar Grade Horária Oficial Agora", type="primary", disabled=not confirmar_calculo):
-        with st.spinner("Calculando combinações sem choque no Relógio Único (07:20 - 18:40)..."):
-            st.session_state.pop("_coord_resultado_temporario",None)
-            df_res, msg = gerar_grade_ortools()
+    st.markdown("#### 2. Calcular e revisar antes de publicar")
+    st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais cadastradas, além dos agrupamentos fixados. Todas são obrigatórias.")
+    modos = ["Nova geração","Preservar grade oficial","Preservar referência histórica atualizada"]
+    modo = st.radio("Estratégia",modos,index=1 if not st.session_state.grade_gerada_df.empty else 2,horizontal=False,key="estrategia_geracao")
+    referencia = None
+    if modo=="Preservar grade oficial":
+        referencia = st.session_state.grade_gerada_df.copy()
+    elif modo=="Preservar referência histórica atualizada":
+        referencia = aplicar_conciliacao_grade(st.session_state.grade_historica_df,st.session_state.conciliacao_docentes)
+    sem_ref = referencia is not None and referencia.empty
+    if sem_ref:
+        st.warning("Não existe grade nessa fonte. Escolha outra estratégia.")
+    if referencia is not None:
+        st.caption("Prioridade: manter a disciplina no mesmo horário; depois manter professor e sala; por fim otimizar as demais preferências. Fixações e restrições continuam obrigatórias.")
+    if st.button("Calcular prévia",type="primary",disabled=sem_ref):
+        st.session_state.pop("_previa_grade",None)
+        st.session_state.pop("_coord_resultado_temporario",None)
+        with st.spinner("Calculando uma proposta de grade..."):
+            base_snapshot = serializar_estado_json()
+            df_res,msg = gerar_grade_ortools(referencia)
             if df_res is not None:
+                base_comparacao = referencia if referencia is not None else st.session_state.grade_gerada_df
+                try:
+                    diff,iguais = comparar_grades(base_comparacao,df_res)
+                    st.session_state["_previa_grade"] = {"grade":df_res,"coord":st.session_state.pop("_coord_resultado_temporario"),"snapshot":base_snapshot,"rev":st.session_state.get("_rev"),"modo":modo,"diff":diff,"iguais":iguais,"msg":msg}
+                except ValueError as e:
+                    st.session_state.pop("_coord_resultado_temporario",None)
+                    st.error(str(e))
+            else:
+                st.error(msg)
+    previa = st.session_state.get("_previa_grade")
+    if previa is not None:
+        obsoleta = previa["snapshot"]!=serializar_estado_json() or previa["rev"]!=st.session_state.get("_rev") or previa["modo"]!=modo
+        if obsoleta:
+            st.warning("A prévia ficou desatualizada após alterações ou troca da estratégia. Calcule novamente.")
+            st.session_state.pop("_previa_grade",None)
+        else:
+            st.subheader("Prévia — ainda não publicada")
+            st.info(previa["msg"])
+            diff = previa["diff"]
+            c = st.columns(4)
+            c[0].metric("Aulas propostas",len(previa["grade"]))
+            c[1].metric("Horários idênticos",previa["iguais"])
+            c[2].metric("Horários com alterações",len(diff))
+            c[3].metric("Turmas afetadas",diff["Turma"].nunique())
+            st.caption("Alterações contam células de horário, não deslocamentos individuais. Uma troca pode alterar duas células.")
+            st.dataframe(diff,hide_index=True,use_container_width=True)
+            with st.expander("Ver proposta completa"):
+                st.dataframe(previa["grade"],hide_index=True,use_container_width=True)
+                st.dataframe(previa["coord"],hide_index=True,use_container_width=True)
+            st.download_button("Baixar prévia e comparação",gerar_excel_bytes({"Previa":previa["grade"],"Alteracoes":diff,"Coordenacao":previa["coord"]}),file_name="previa_grade.xlsx")
+            confirmar = st.checkbox("Confirmo que revisei esta prévia e desejo publicá-la.",key="aprovar_previa_"+str(st.session_state.get("_rev",0))+"_"+str(id(previa)))
+            if st.button("Publicar grade revisada",type="primary",disabled=not confirmar):
                 anteriores = (st.session_state.grade_gerada_df.copy(),st.session_state.coordenacao_gerada_df.copy(),st.session_state.ultima_geracao)
-                st.session_state.coordenacao_gerada_df = st.session_state.pop("_coord_resultado_temporario")
-                st.session_state.grade_gerada_df = df_res
+                st.session_state.grade_gerada_df = previa["grade"].copy()
+                st.session_state.coordenacao_gerada_df = previa["coord"].copy()
                 st.session_state.ultima_geracao = datetime.now().strftime("%d/%m/%Y às %H:%M:%S")
                 ok,msg_s = salvar_em_disco()
                 if ok:
-                    st.success(f"{msg} ({msg_s})")
+                    st.session_state.pop("_previa_grade",None)
+                    st.success("Grade publicada. "+msg_s)
                 else:
                     st.session_state.grade_gerada_df,st.session_state.coordenacao_gerada_df,st.session_state.ultima_geracao = anteriores
-                    st.error("Nova grade não gravada. A grade anterior foi preservada.")
-            else:
-                st.error(msg)
+                    st.error("Nova grade não gravada. Grade anterior preservada.")
+            if st.button("Descartar prévia"):
+                st.session_state.pop("_previa_grade",None)
+                st.rerun()
 
     if not st.session_state.grade_gerada_df.empty:
         st.markdown(f"#### 📅 Grade Oficial Ativa (Gerada em: {st.session_state.ultima_geracao})")
