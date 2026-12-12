@@ -102,8 +102,13 @@ SCHEMAS = {
     "turmas_df": ["Turma","Serie","Segmento","Turno","Sala","Dias_6_Aula"],
     "professores_df": ["Professor","Bloqueio_Manha","Bloqueio_Tarde","Max_Aulas_Dia","Observacoes"],
     "matriz_df": ["Turma","Disciplina","Professor","Aulas_Semana"],
-    "plantoes_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim"],
-    "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico"],
+    "plantoes_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
+    "plantoes_referencia_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
+    "plantoes_publicados_df": ["Publico","Series_Atendidas","Disciplina","Professor","Dia","Inicio","Fim","Turno_Origem","Sala","Fixar","Professor_Origem"],
+    "escolinhas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Margem_Antes_Min","Margem_Depois_Min"],
+    "escolinhas_publicadas_df": ["Codigo","Modalidade","Unidade","Professor","Dia","Inicio","Fim","Duracao","Vagas","Publico","Sala","Fixar","Margem_Antes_Min","Margem_Depois_Min"],
+    "compromissos_externos_df": ["Unidade","Professor","Dia","Inicio","Fim","Margem_Antes_Min","Margem_Depois_Min","Atividade"],
+    "grade_protegida_df": ["Sala","Turma","Segmento","Turno","Dia","Aula","Horario","Disciplina","Professor"],
     "inscritos_escolinhas_df": ["Carimbo","Aluno","Turma","Codigo_Escolhido"],
     "disponibilidade_df": ["Professor","Dia","Inicio","Fim"],
     "preferencias_df": ["Professor","Dia","Inicio","Fim","Peso"],
@@ -150,6 +155,10 @@ def init_session_state():
     for key, cols in SCHEMAS.items():
         if key not in st.session_state:
             st.session_state[key] = pd.DataFrame(columns=cols)
+        elif isinstance(st.session_state[key],pd.DataFrame):
+            df = st.session_state[key]
+            if any(c not in df.columns for c in cols):
+                st.session_state[key] = df.reindex(columns=list(dict.fromkeys(cols+list(df.columns))))
     if "conciliacao_docentes" not in st.session_state:
         st.session_state.conciliacao_docentes = {}
     if "regras" not in st.session_state:
@@ -179,6 +188,11 @@ def serializar_estado_json():
         "professores_df": st.session_state.professores_df.to_dict(orient="records"),
         "matriz_df": st.session_state.matriz_df.to_dict(orient="records"),
         "plantoes_df": st.session_state.plantoes_df.to_dict(orient="records"),
+        "plantoes_referencia_df": st.session_state.plantoes_referencia_df.to_dict(orient="records"),
+        "plantoes_publicados_df": st.session_state.plantoes_publicados_df.to_dict(orient="records"),
+        "escolinhas_publicadas_df": st.session_state.escolinhas_publicadas_df.to_dict(orient="records"),
+        "compromissos_externos_df": st.session_state.compromissos_externos_df.to_dict(orient="records"),
+        "grade_protegida_df": st.session_state.grade_protegida_df.to_dict(orient="records"),
         "escolinhas_df": st.session_state.escolinhas_df.to_dict(orient="records"),
         "inscritos_escolinhas_df": st.session_state.inscritos_escolinhas_df.to_dict(orient="records"),
         "grade_gerada_df": st.session_state.grade_gerada_df.to_dict(orient="records"),
@@ -204,7 +218,7 @@ def restaurar_estado_json(json_str):
         logo_doc = b_data.pop("logo_documento_b64", None)
         b_data["logo_documento_bytes"] = base64.b64decode(logo_doc) if logo_doc else None
         st.session_state.brand.update(b_data)
-    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df"):
+    for opcional in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df"):
         if opcional not in data:
             st.session_state[opcional] = pd.DataFrame(columns=SCHEMAS[opcional])
     for key in SCHEMAS:
@@ -608,12 +622,12 @@ def calcular_carga_total_professores():
             if nome in resumo:
                 resumo[nome]["Compartilhadas" if len(nomes)>1 else "Regular"] += int(r["Aulas_Semana"])
 
-    for _, r in st.session_state.plantoes_df.iterrows():
+    for _, r in st.session_state.plantoes_publicados_df.iterrows():
         p = r["Professor"]
         if p in resumo:
             resumo[p]["Plantoes"] += 1
 
-    for _, r in st.session_state.escolinhas_df.iterrows():
+    for _, r in st.session_state.escolinhas_publicadas_df.iterrows():
         p = r["Professor"]
         if p in resumo:
             qtd = 2 if r["Duracao"] == "1h40" else 1
@@ -972,6 +986,78 @@ def auditar_solucao(grade,coord_auto,matriz,turmas,professores,grupos,fixas,coor
                     erros.append("Coordenação em conflito com aula ou intervalo: "+p)
     return sorted(set(erros))
 
+def texto_celula(v):
+    return "" if pd.isna(v) else str(v).strip()
+
+def booleano_celula(v):
+    return texto_celula(v).lower() in ("true","1","sim","yes")
+
+def ler_intervalo(inicio,fim):
+    a,b = texto_celula(inicio),texto_celula(fim)
+    if not all(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",v) for v in (a,b)):
+        raise ValueError("Use horários no formato HH:MM.")
+    a,b=time_to_min(a),time_to_min(b)
+    if a>=b:
+        raise ValueError("O horário final deve ser posterior ao inicial.")
+    return a,b
+
+def margem_minutos(v):
+    if not texto_celula(v):
+        return 0
+    x=float(v)
+    if not 0<=x<=240 or x!=int(x):
+        raise ValueError("A margem de deslocamento deve ser um inteiro entre 0 e 240 minutos.")
+    return int(x)
+
+def compromissos_cadastrados(df,cadastro,fonte,externos=False):
+    eventos=[]
+    pendentes=0
+    for _,r in df.iterrows():
+        p=texto_celula(r.get("Professor"))
+        if not p:
+            pendentes+=1
+            continue
+        if p not in cadastro:
+            raise ValueError(f"{fonte}: docente não cadastrado ({p}).")
+        a,b=ler_intervalo(r.get("Inicio"),r.get("Fim"))
+        dias=[x.strip() for x in texto_celula(r.get("Dia")).split(",")]
+        if not dias or any(d not in DIAS_SEMANA for d in dias):
+            raise ValueError(f"{fonte}: dia inválido para {p}.")
+        antes=margem_minutos(r.get("Margem_Antes_Min"))
+        depois=margem_minutos(r.get("Margem_Depois_Min"))
+        unidade=texto_celula(r.get("Unidade"))
+        if externos and not unidade:
+            raise ValueError("Informe a unidade de cada compromisso externo.")
+        for d in sorted(set(dias)):
+            eventos.append((p,d,max(0,a-antes),min(1440,b+depois)))
+    return eventos,pendentes
+
+def fixacoes_da_protecao(protegida,turmas,slots):
+    if protegida.empty:
+        return pd.DataFrame(columns=SCHEMAS["aulas_fixadas_df"])
+    chaves=["Turma","Dia","Horario"]
+    if protegida.duplicated(chaves).any():
+        raise ValueError("Proteção de grade contém horários duplicados.")
+    existentes = {r["Turma"]:r for _,r in turmas.iterrows()}
+    for _,r in protegida.iterrows():
+        if r["Turma"] not in existentes:
+            raise ValueError("Turma protegida deixou de existir: "+str(r["Turma"]))
+        correspondentes=[sl for sl in slots[r["Turma"]] if sl["Dia"]==r["Dia"] and sl["Inicio"]+" - "+sl["Fim"]==r["Horario"]]
+        if len(correspondentes)!=1:
+            raise ValueError("Horário protegido não existe mais: "+str(r["Turma"]))
+        sl=correspondentes[0]
+        if any(str(sl[c])!=str(r[c]) for c in ("Sala","Segmento","Turno","Aula")):
+            raise ValueError("Configuração de turma/tempo alterada em aula protegida: "+str(r["Turma"]))
+    return protegida[SCHEMAS["aulas_fixadas_df"]].copy()
+
+def conferir_protecao(grade,protegida):
+    if protegida.empty:
+        return True
+    cols=SCHEMAS["grade_gerada_df"]
+    atual=grade[cols].astype(str)
+    antiga=protegida[cols].astype(str)
+    return set(map(tuple,antiga.to_numpy())).issubset(set(map(tuple,atual.to_numpy())))
+
 def gerar_grade_ortools(referencia=None):
     """Solver CP-SAT com Relógio Único (cruzamento exato de minutos entre turnos/intervalos)."""
     if any(st.session_state[k].empty for k in ["turmas_df", "professores_df", "matriz_df"]):
@@ -986,8 +1072,9 @@ def gerar_grade_ortools(referencia=None):
     turmas_df = st.session_state.turmas_df
     matriz_df = st.session_state.matriz_df.reset_index(drop=True)
     profs_df = st.session_state.professores_df.set_index("Professor")
-    plantoes_df = st.session_state.plantoes_df
-    escolinhas_df = st.session_state.escolinhas_df
+    plantoes_df = st.session_state.plantoes_publicados_df
+    escolinhas_df = st.session_state.escolinhas_publicadas_df
+    protegida = st.session_state.grade_protegida_df
 
     # Validação antes da resolução: não ignorar referências inválidas.
     for df, campos, nome in [
@@ -1028,30 +1115,30 @@ def gerar_grade_ortools(referencia=None):
 
     try:
         grupos_linha, grupos_cfg = validar_grupos_compartilhados(matriz_df,st.session_state.grupos_compartilhados_df,slots_por_turma)
-        fixacoes = resolver_aulas_fixadas(st.session_state.aulas_fixadas_df,matriz_df,slots_por_turma,grupos_linha,grupos_cfg,int(st.session_state.regras["intervalo_min"]))
+        fixas_efetivas = pd.concat([st.session_state.aulas_fixadas_df,fixacoes_da_protecao(protegida,turmas_df,slots_por_turma)],ignore_index=True).drop_duplicates()
+        fixacoes = resolver_aulas_fixadas(fixas_efetivas,matriz_df,slots_por_turma,grupos_linha,grupos_cfg,int(st.session_state.regras["intervalo_min"]))
     except ValueError as e:
         return None,str(e)
     compromissos_prof = {p: [] for p in profs_df.index}
     pendencias_atividades = 0
-    for fonte,df_fixo in (("Acompanhamento",plantoes_df),("Escolinha",escolinhas_df)):
-        for _,r in df_fixo.iterrows():
-            p = str(r.get("Professor","")).strip() if pd.notna(r.get("Professor")) else ""
-            if not p:
-                pendencias_atividades += 1
-                continue
-            if p not in compromissos_prof:
-                return None,f"{fonte}: professor não cadastrado ({p})."
-            try:
-                ini,fim = time_to_min(str(r["Inicio"])),time_to_min(str(r["Fim"]))
-                dias = [d.strip() for d in str(r["Dia"]).split(",")]
-                if not 0<=ini<fim<=1440 or not dias or any(d not in DIAS_SEMANA for d in dias):
-                    raise ValueError()
-            except (ValueError,TypeError,KeyError):
-                return None,f"{fonte}: horário inválido para {p}."
-            for dia in set(dias):
-                evento = (dia,ini,fim)
-                if evento not in compromissos_prof[p]:
-                    compromissos_prof[p].append(evento)
+    salas_fixadas = {}
+    try:
+        for fonte,df_fixo in (("Acompanhamento",plantoes_df),("Escolinha",escolinhas_df),("Outra unidade",st.session_state.compromissos_externos_df)):
+            eventos,pendentes=compromissos_cadastrados(df_fixo,profs_df.index,fonte,externos=fonte=="Outra unidade")
+            pendencias_atividades+=pendentes
+            for p,d,a,b in eventos:
+                if (d,a,b) not in compromissos_prof[p]:
+                    compromissos_prof[p].append((d,a,b))
+            # Sala física dos acompanhamentos aprovados, da mesma unidade da grade regular.
+            if fonte=="Acompanhamento":
+                for _,r in df_fixo.iterrows():
+                    sala=texto_celula(r.get("Sala"))
+                    if sala:
+                        a,b=ler_intervalo(r["Inicio"],r["Fim"])
+                        for d in texto_celula(r["Dia"]).split(","):
+                            salas_fixadas.setdefault((sala,d.strip()),[]).append((a,b))
+    except (ValueError,TypeError,KeyError) as e:
+        return None,str(e)
     dias_atividades = {p:{d for d,a,b in lista} for p,lista in compromissos_prof.items()}
 
     # Bloqueios individuais e coordenação semanal cadastrada.
@@ -1134,6 +1221,8 @@ def gerar_grade_ortools(referencia=None):
             if any(bool(profs_df.loc[p,"Bloqueio_Manha" if slot["Turno"]=="Manhã" else "Bloqueio_Tarde"]) for p in profs):
                 continue
             if any(c_dia==slot["Dia"] and intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],c_ini,c_fim) for p in profs for c_dia,c_ini,c_fim in compromissos_prof[p]):
+                continue
+            if any(intervals_overlap(slot["Min_Ini"],slot["Min_Fim"],a,b) for a,b in salas_fixadas.get((str(slot["Sala"]),slot["Dia"]),[])):
                 continue
             if any(conflito_coordenacao(slot,d,t,a,b,intervalo) for p in profs for d,t,a,b in coord_fixa[p]):
                 continue
@@ -1328,11 +1417,15 @@ def gerar_grade_ortools(referencia=None):
     coord_resultado = [{"Professor":p,"Dia":d,"Inicio":formato_h(a),"Fim":formato_h(b)} for p,d,a,b,v in escolhas_coord if solver.Value(v)]
     grade_final = pd.DataFrame(resultado,columns=SCHEMAS["grade_gerada_df"])
     coord_final = pd.DataFrame(coord_resultado,columns=SCHEMAS["coordenacao_gerada_df"])
-    erros = auditar_solucao(grade_final,coord_final,matriz_df,turmas_df,profs_df,st.session_state.grupos_compartilhados_df,st.session_state.aulas_fixadas_df,coord_fixa,compromissos_prof,intervalo,exigido)
+    erros = auditar_solucao(grade_final,coord_final,matriz_df,turmas_df,profs_df,st.session_state.grupos_compartilhados_df,fixas_efetivas,coord_fixa,compromissos_prof,intervalo,exigido)
+    if not conferir_protecao(grade_final,protegida):
+        erros.append("A grade protegida sofreu alteração.")
     if erros:
         return None,"Auditoria pós-cálculo rejeitou a proposta: "+"; ".join(erros[:10])
     st.session_state["_coord_resultado_temporario"] = coord_final
     aviso = f" Atenção: {pendencias_atividades} atividade(s) sem professor definido não puderam ser cruzadas." if pendencias_atividades else ""
+    if st.session_state.plantoes_publicados_df.empty or st.session_state.escolinhas_publicadas_df.empty:
+        aviso += " Módulos complementares sem horários aprovados não foram usados como bloqueios."
     return grade_final, "Auditoria pós-cálculo aprovada para as restrições modeladas. " + qualidade + aviso
 
 # ==============================================================================
@@ -1515,6 +1608,9 @@ with st.sidebar:
             "Escolinhas culturais e esportivas",
             "Geração da grade regular",
             "Fixação e movimentação de aulas",
+            "Proteção de turnos e turmas",
+            "Outras unidades",
+            "Validação integrada",
             "Consulta de horários",
             "Impressão e relatórios",
             "Histórico de versões"
@@ -1974,7 +2070,7 @@ elif modulo == "Regras e disponibilidade":
 
 elif modulo == "Importação de cadastros":
     st.subheader("Importação e exportação de cadastros")
-    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df","coordenacao_gerada_df")}
+    chaves = {k:k.replace("_df","") for k in SCHEMAS if k not in ("grade_gerada_df","grade_historica_df","inscritos_escolinhas_df","coordenacao_gerada_df","grade_protegida_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df")}
     modelo = io.BytesIO()
     with pd.ExcelWriter(modelo, engine="openpyxl") as writer:
         for k,v in chaves.items():
@@ -2128,6 +2224,76 @@ elif modulo == "Diagnóstico de conflitos":
         st.caption("Nomes são comparados literalmente após separar docentes por barra. Possível compartilhamento não é confirmação. Acompanhamentos, escolinhas, disponibilidade e coordenação ainda não fazem parte deste diagnóstico.")
         st.download_button("Baixar diagnóstico em Excel",gerar_excel_bytes({"Diagnostico":diag}),file_name="diagnostico_grade.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+elif modulo == "Proteção de turnos e turmas":
+    st.title("Proteção integral de horários")
+    st.caption("Preserva exatamente as aulas da seleção: professor, disciplina, sala, dia, horário e tempo. Se algum cadastro ficar incompatível, o motor rejeitará a geração em vez de mover aulas protegidas.")
+    base=st.session_state.grade_gerada_df
+    if base.empty:
+        st.info("Publique primeiro uma grade regular para proteger seus horários. A referência histórica não é uma grade aprovada.")
+    else:
+        t=st.session_state.turmas_df[["Turma","Serie"]]
+        ref=base.merge(t,on="Turma",how="left")
+        turno=st.multiselect("Turnos inteiros",sorted(ref["Turno"].unique()),key="prot_turno")
+        seg=st.multiselect("Segmentos inteiros",sorted(ref["Segmento"].unique()),key="prot_seg")
+        serie=st.multiselect("Séries inteiras",sorted(ref["Serie"].dropna().unique()),key="prot_serie")
+        turma=st.multiselect("Turmas específicas",sorted(ref["Turma"].unique()),key="prot_turma")
+        mask=ref["Turno"].isin(turno)|ref["Segmento"].isin(seg)|ref["Serie"].isin(serie)|ref["Turma"].isin(turma)
+        novas=ref.loc[mask,SCHEMAS["grade_gerada_df"]]
+        st.metric("Aulas da seleção",len(novas))
+        if st.button("Proteger seleção",disabled=novas.empty):
+            anterior=st.session_state.grade_protegida_df.copy()
+            df=pd.concat([anterior,novas],ignore_index=True).drop_duplicates()
+            if df.duplicated(["Turma","Dia","Horario"]).any():
+                st.error("Há uma fotografia anterior diferente no mesmo horário. Desproteja-a antes.")
+            else:
+                st.session_state.grade_protegida_df=df
+                ok,msg=salvar_em_disco()
+                if ok:
+                    st.success(msg)
+                else:
+                    st.session_state.grade_protegida_df=anterior
+    atual=st.session_state.grade_protegida_df
+    st.metric("Aulas protegidas",len(atual))
+    if not atual.empty:
+        st.dataframe(atual.groupby(["Turno","Segmento","Turma"]).size().reset_index(name="Aulas protegidas"),hide_index=True)
+        liberar=st.multiselect("Turmas para desproteger",sorted(atual["Turma"].unique()),key="prot_liberar")
+        if st.button("Desproteger turmas selecionadas",disabled=not liberar):
+            anterior=atual.copy()
+            st.session_state.grade_protegida_df=atual[~atual["Turma"].isin(liberar)].reset_index(drop=True)
+            ok,msg=salvar_em_disco()
+            if ok:
+                st.success(msg)
+                st.rerun()
+            else:
+                st.session_state.grade_protegida_df=anterior
+        st.download_button("Baixar aulas protegidas",gerar_excel_bytes({"Protegidas":atual}),file_name="aulas_protegidas.xlsx")
+    st.caption("A proteção é aplicada às aulas da grade regular. A coordenação é calculada separadamente e ainda pode ser reorganizada para manter a viabilidade.")
+
+elif modulo == "Outras unidades":
+    st.title("Compromissos de outras unidades")
+    st.caption("Cadastre ou importe a agenda fixa dos professores compartilhados. O nome do docente deve corresponder ao cadastro central. Não é necessário importar alunos nem a grade inteira da outra unidade.")
+    st.warning("Sem a grade da outra unidade, a validação interunidades permanece incompleta. As margens de deslocamento são informadas pela escola; em branco equivalem a zero.")
+    externos=st.data_editor(st.session_state.compromissos_externos_df,num_rows="dynamic",hide_index=True,use_container_width=True,key="externos_editor_"+str(st.session_state.get("_rev",0)),column_config={
+        "Professor":st.column_config.SelectboxColumn(options=st.session_state.professores_df["Professor"].tolist()),
+        "Dia":st.column_config.SelectboxColumn(options=DIAS_SEMANA),
+        "Margem_Antes_Min":st.column_config.NumberColumn("Deslocamento antes (min)",min_value=0,max_value=240,step=1),
+        "Margem_Depois_Min":st.column_config.NumberColumn("Deslocamento depois (min)",min_value=0,max_value=240,step=1)})
+    st.download_button("Baixar modelo de importação",gerar_excel_bytes({"compromissos_externos":pd.DataFrame(columns=SCHEMAS["compromissos_externos_df"])}),file_name="modelo_outras_unidades.xlsx")
+    if st.button("Validar e salvar compromissos externos"):
+        try:
+            eventos,pendentes=compromissos_cadastrados(externos,set(st.session_state.professores_df["Professor"]),"Outra unidade",externos=True)
+            if pendentes:
+                raise ValueError("Informe os professores de todos os compromissos.")
+            anterior=st.session_state.compromissos_externos_df.copy()
+            st.session_state.compromissos_externos_df=externos.reset_index(drop=True)
+            ok,msg=salvar_em_disco()
+            if ok:
+                st.success(msg+" Revalide as grades existentes.")
+            else:
+                st.session_state.compromissos_externos_df=anterior
+        except (ValueError,TypeError,KeyError) as e:
+            st.error(str(e))
+
 elif modulo == "Fixação e movimentação de aulas":
     st.title("Fixação e movimentação de aulas")
     st.caption("A fixação é uma restrição obrigatória para a próxima geração. Não modifica a grade vigente nem a histórica.")
@@ -2216,7 +2382,8 @@ elif modulo == "Geração da grade regular":
 
     st.divider()
     st.markdown("#### 2. Calcular e revisar antes de publicar")
-    st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais cadastradas, além dos agrupamentos fixados. Todas são obrigatórias.")
+    st.caption(f"{len(st.session_state.aulas_fixadas_df)} fixações individuais e {len(st.session_state.grade_protegida_df)} aulas protegidas por escopo. Todas são obrigatórias.")
+    st.info("Somente acompanhamentos e escolinhas aprovados, e compromissos externos cadastrados, bloqueiam a grade regular. Cadastros de referência não são bloqueios.")
     modos = ["Nova geração","Preservar grade oficial","Preservar referência histórica atualizada"]
     modo = st.radio("Estratégia",modos,index=1 if not st.session_state.grade_gerada_df.empty else 2,horizontal=False,key="estrategia_geracao")
     referencia = None
@@ -2477,7 +2644,7 @@ elif modulo == "Consulta de horários":
                 except Exception:
                     st.warning("Uma linha da grade possui horário inválido e não foi exibida.")
             if not historica and tipo == "Professor" and st.checkbox("Incluir acompanhamentos, escolinhas e coordenação cadastrados", value=True):
-                for chave, rotulo, campo in [("plantoes_df","Acompanhamento","Disciplina"),("escolinhas_df","Escolinha","Modalidade"),("coordenacao_df","Coordenação fixa",None),("coordenacao_gerada_df","Coordenação calculada",None)]:
+                for chave, rotulo, campo in [("plantoes_publicados_df","Acompanhamento","Disciplina"),("escolinhas_publicadas_df","Escolinha","Modalidade"),("compromissos_externos_df","Outra unidade","Atividade"),("coordenacao_df","Coordenação fixa",None),("coordenacao_gerada_df","Coordenação calculada",None)]:
                     for _, linha in st.session_state[chave].iterrows():
                         if str(linha.get("Professor","")).strip() != escolhido:
                             continue
@@ -2561,7 +2728,7 @@ elif modulo == "Histórico de versões":
                         pendente = serializar_estado_json()!=st.session_state.get("_saved_state")
                         if pendente:
                             st.warning("Há alterações pendentes. Salve ou baixe o estado atual antes de restaurar.")
-                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
+                        completa = all(k in dados and isinstance(dados[k],list) for k in SCHEMAS if k not in ("grupos_compartilhados_df","coordenacao_gerada_df","aulas_fixadas_df","plantoes_referencia_df","plantoes_publicados_df","escolinhas_publicadas_df","compromissos_externos_df","grade_protegida_df")) and all(k in dados for k in ("brand","regras","horarios_segmentos","periodo_letivo","ultima_geracao"))
                         if not completa:
                             st.warning("Versão com estrutura anterior ou incompleta. Baixe o arquivo para conferência; a restauração direta está desativada.")
                         confirmar = st.checkbox("Confirmo a restauração desta versão completa",key=f"hist_confirm_{rev}")
