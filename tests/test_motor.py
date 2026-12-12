@@ -23,6 +23,7 @@ NAMES = {
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
+    "validar_disponibilidade_substituicoes", "candidatos_substituicao",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -97,6 +98,50 @@ class EngineTests(unittest.TestCase):
                 self.assertFalse(self.f["intervals_overlap"](tm(c["Inicio"]),tm(c["Fim"]),440,490))
         diag=self.f["diagnosticar_grade"](grade)
         self.assertFalse((diag["Situação"]=="Conferir sobreposição").any())
+
+    def test_substitute_declared_availability_and_conflicts(self):
+        grade,coord=self.solve()
+        aula=grade[(grade.Turma=="T1")&(grade.Dia=="Segunda")&(grade.Disciplina=="MAT")].iloc[0].to_dict()
+        data=pd.Timestamp("2027-02-01")
+        self.s.professores_df=pd.concat([self.s.professores_df,pd.DataFrame([
+            {"Professor":"P5","Bloqueio_Manha":False,"Bloqueio_Tarde":False,"Max_Aulas_Dia":5,"Observacoes":""},
+            {"Professor":"P6","Bloqueio_Manha":False,"Bloqueio_Tarde":False,"Max_Aulas_Dia":5,"Observacoes":""}
+        ])],ignore_index=True)
+        disponiveis=pd.DataFrame([{"Professor":"P5","Dia":"Segunda","Inicio":"07:00","Fim":"12:00","Valido_De":"2027-02-01","Valido_Ate":"2027-02-28","Observacao":""}])
+        eventos=self.f["eventos_regulares"](grade)
+        registros=self.s.substituicoes_df
+        def candidatos():
+            return self.f["candidatos_substituicao"](data,aula,grade,self.s.professores_df,self.s.matriz_df,disponiveis,registros,eventos,self.s.disponibilidade_df,90)
+        self.assertEqual(candidatos().Professor.tolist(),["P5"])
+        self.assertEqual(candidatos().iloc[0]["Experiência na matriz"],"Outra disciplina")
+        # Sem disponibilidade expressa, P6 jamais é oferecido.
+        disponiveis.loc[0,"Valido_Ate"]="2027-02-01"
+        self.assertEqual(candidatos().Professor.tolist(),["P5"])
+        a,b=self.f["ler_intervalo"](*aula["Horario"].split(" - "))
+        evento=dict(eventos[0],professores={"P5"},dia=aula["Dia"],a=a,b=b,turno=aula["Turno"],tipo="Coordenação",sala=None)
+        eventos.append(evento)
+        self.assertTrue(candidatos().empty)
+        eventos.pop()
+        registros=pd.DataFrame([{"Data":"2027-02-01","Turma":"T2","Horario":aula["Horario"],"Turno":"Manhã","Status":"Confirmada","Substituto":"P5","Titular":"P4"}])
+        self.assertTrue(candidatos().empty)
+        registros.loc[0,"Status"]="Cancelada"
+        self.assertEqual(candidatos().Professor.tolist(),["P5"])
+        registros.loc[0,["Turma","Status"]]=["T1","Confirmada"]
+        with self.assertRaisesRegex(ValueError,"Já existe"):
+            candidatos()
+        registros=registros.iloc[0:0]
+        disponiveis.loc[0,"Valido_De"]="2027-02-02"
+        disponiveis.loc[0,"Valido_Ate"]="2027-02-28"
+        self.assertTrue(candidatos().empty)
+        disponiveis.loc[0,"Valido_De"]="2027-02-01"
+        self.s.disponibilidade_df=pd.DataFrame([{"Professor":"P5","Dia":"Segunda","Inicio":"07:00","Fim":"12:00"}])
+        self.assertTrue(candidatos().empty)
+
+    def test_substitute_shared_class_rejected(self):
+        grade,_=self.solve()
+        aula=grade[(grade.Dia=="Terça")&(grade.Disciplina=="EDF")].iloc[0].to_dict()
+        with self.assertRaisesRegex(ValueError,"compartilhadas"):
+            self.f["candidatos_substituicao"]("2027-02-02",aula,grade,self.s.professores_df,self.s.matriz_df,self.s.disponibilidade_substituicoes_df,self.s.substituicoes_df,self.f["eventos_regulares"](grade),self.s.disponibilidade_df,90)
 
     def test_inconsistent_lock_rejected(self):
         self.s.aulas_fixadas_df.loc[0,"Dia"]="Segunda"
