@@ -13,7 +13,7 @@ from ortools.sat.python import cp_model
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAMES = {
-    "time_to_min", "intervals_overlap", "horarios_configurados", "obter_slots_ativos_turma",
+    "time_to_min", "intervals_overlap", "horarios_configurados", "limites_diarios_turma", "obter_slots_ativos_turma",
     "nomes_docentes", "validar_grupos_compartilhados", "resolver_aulas_fixadas",
     "janelas_coordenacao", "conflito_coordenacao", "datas_suspensas",
     "chave_horario_grade", "assinatura_aula", "indexar_grade_comparacao",
@@ -75,6 +75,53 @@ class EngineTests(unittest.TestCase):
         grade,msg=self.f["gerar_grade_ortools"](ref)
         self.assertIsNotNone(grade,msg)
         return grade,self.s["_coord_resultado_temporario"].copy()
+
+    def test_automatic_exit_distribution_27_lessons_afternoon(self):
+        seg="Fund II Tarde"
+        self.s.horarios_segmentos={seg:self.f["SLOTS_DEFINICAO"][seg]}
+        self.s.regras.update(coordenacao_min=0,distribuicao_diaria={seg:{
+            d:{"minimo":5,"maximo":5 if d in ("Segunda","Sexta") else 6}
+            for d in self.f["DIAS_SEMANA"]}})
+        self.s.turmas_df=pd.DataFrame([{"Turma":"T1","Serie":"6º","Segmento":seg,"Turno":"Tarde","Sala":"S1","Dias_6_Aula":""}])
+        self.s.professores_df.loc[:,"Bloqueio_Tarde"]=False
+        self.s.professores_df.loc[:,"Max_Aulas_Dia"]=6
+        self.s.matriz_df=pd.DataFrame([{"Turma":"T1","Disciplina":d,"Professor":p,"Aulas_Semana":9} for d,p in [("MAT","P1"),("POR","P2"),("CIE","P3")]])
+        for k in ("grupos_compartilhados_df","aulas_fixadas_df","disponibilidade_df"):
+            self.s[k]=pd.DataFrame(columns=self.f["SCHEMAS"][k])
+        grade,coord=self.solve()
+        self.assertEqual(len(grade),27)
+        cont=grade.groupby("Dia").size()
+        self.assertEqual(cont["Segunda"],5)
+        self.assertEqual(cont["Sexta"],5)
+        self.assertEqual(sum(cont==6),2)
+        for dia,g in grade.groupby("Dia"):
+            self.assertEqual(set(g["Aula"]),{f"{n}ª Aula" for n in range(1,len(g)+1)})
+        self.assertTrue(grade[grade.Aula=="6ª Aula"].Horario.eq("17:50 - 18:40").all())
+        self.s.grade_protegida_df=grade.copy()
+        nova,_=self.solve()
+        self.assertTrue(self.f["conferir_protecao"](nova,grade))
+        self.s.matriz_df.loc[0,"Aulas_Semana"]=11
+        invalid,msg=self.f["gerar_grade_ortools"]()
+        self.assertIsNone(invalid)
+        self.assertIn("Matriz incompleta",msg)
+
+    def test_automatic_exit_distribution_morning_all_weekdays(self):
+        seg="Fund II Manhã"
+        self.s.horarios_segmentos={seg:self.f["SLOTS_DEFINICAO"][seg]}
+        self.s.regras.update(coordenacao_min=0,distribuicao_diaria={seg:{
+            d:{"minimo":5,"maximo":6} for d in self.f["DIAS_SEMANA"]}})
+        self.s.turmas_df=pd.DataFrame([{"Turma":"T1","Serie":"6º","Segmento":seg,"Turno":"Manhã","Sala":"S1","Dias_6_Aula":""}])
+        self.s.professores_df.loc[:,"Max_Aulas_Dia"]=6
+        self.s.matriz_df=pd.DataFrame([{"Turma":"T1","Disciplina":d,"Professor":p,"Aulas_Semana":9} for d,p in [("MAT","P1"),("POR","P2"),("CIE","P3")]])
+        for k in ("grupos_compartilhados_df","aulas_fixadas_df","disponibilidade_df"):
+            self.s[k]=pd.DataFrame(columns=self.f["SCHEMAS"][k])
+        self.s.aulas_fixadas_df=pd.DataFrame([{"Turma":"T1","Disciplina":"MAT","Professor":"P1","Dia":"Segunda","Horario":"11:50 - 12:40"}])
+        grade,_=self.solve()
+        self.assertEqual(len(grade),27)
+        cont=grade.groupby("Dia").size()
+        self.assertEqual(cont["Segunda"],6)
+        self.assertEqual(sum(cont==6),2)
+        self.assertEqual(self.s.turmas_df.iloc[0]["Dias_6_Aula"],"")
 
     def test_integrated_group_lock_coordination(self):
         grade,coord=self.solve()
