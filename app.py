@@ -1480,11 +1480,14 @@ elif modulo == "Análise da grade histórica":
         previa = hist.copy()
         def docente_previa(r):
             chave = "disciplina_turno:"+str(r["Disciplina"]).strip()+"|"+str(r["Turno"]).strip()
+            chave_segmento = chave+"|"+str(r["Segmento"]).strip()
+            if chave_segmento in mapa:
+                return mapa[chave_segmento]["destino"]
             if chave in mapa:
                 return mapa[chave]["destino"]
             return " / ".join(mapa.get(n.strip(),{}).get("destino",n.strip()) for n in str(r["Professor"]).split("/"))
         previa["Professor"] = previa.apply(docente_previa,axis=1)
-        regras_turno = pd.DataFrame([{"Disciplina":k.split(":",1)[1].split("|",1)[0],"Turno":k.split("|",1)[1],"Professor":v["destino"]} for k,v in mapa.items() if k.startswith("disciplina_turno:") and "|" in k],columns=["Disciplina","Turno","Professor"])
+        regras_turno = pd.DataFrame([{"Disciplina":partes[0],"Turno":partes[1],"Segmento":partes[2] if len(partes)>2 else "Todos","Professor":v["destino"]} for k,v in mapa.items() if k.startswith("disciplina_turno:") and "|" in k for partes in [k.split(":",1)[1].split("|",2)]],columns=["Disciplina","Turno","Segmento","Professor"])
         matriz_previa = previa.groupby(["Turma","Disciplina","Professor"],dropna=False).size().reset_index(name="Aulas_Semana")
         def situacao_previa(p):
             nomes = [n.strip() for n in p.split("/")]
