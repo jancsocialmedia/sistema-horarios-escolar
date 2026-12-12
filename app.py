@@ -1080,15 +1080,38 @@ st.markdown(f"""
 # ==============================================================================
 # 3. FUNÇÕES DE VALIDAÇÃO (RELÓGIO ÚNICO) E MOTOR OR-TOOLS
 # ==============================================================================
+def limites_diarios_turma(row_turma):
+    seg=row_turma["Segmento"]
+    tempos=horarios_configurados()[seg]
+    regras=st.session_state.regras
+    politica=regras.get("distribuicao_diaria",{}).get(seg)
+    limites={}
+    if politica is not None:
+        for dia in DIAS_SEMANA:
+            l=politica.get(dia,{})
+            minimo,maximo=l.get("minimo"),l.get("maximo")
+            if type(minimo) is not int or type(maximo) is not int or not 0<=minimo<=maximo<=len(tempos):
+                raise ValueError("Limites diários inválidos: "+str(seg)+" / "+dia)
+            if regras.get("bloquear_extensao",False) and row_turma["Turno"]=="Tarde" and dia in ("Segunda","Sexta"):
+                maximo=min(maximo,5)
+                if minimo>maximo:
+                    raise ValueError("Limite mínimo incompatível com bloqueio de extensão: "+dia)
+            limites[dia]=(minimo,maximo)
+    else:
+        dias_6={d.strip() for d in str(row_turma.get("Dias_6_Aula","")).split(",") if d.strip()}
+        for dia in DIAS_SEMANA:
+            n=sum(t["aula"]!="6ª Aula" or dia in dias_6 for t in tempos)
+            limites[dia]=(n,n)
+    return limites
+
 def obter_slots_ativos_turma(row_turma):
     """Retorna todos os slots (Dia, Aula, Inicio, Fim, Min_Ini, Min_Fim) válidos da turma."""
     seg = row_turma["Segmento"]
-    dias_6 = [d.strip() for d in str(row_turma["Dias_6_Aula"]).split(",") if d.strip()]
+    limites=limites_diarios_turma(row_turma)
     slots = []
     for dia in DIAS_SEMANA:
-        for s in horarios_configurados()[seg]:
-            if s["aula"] == "6ª Aula" and dia not in dias_6:
-                continue
+        minimo,maximo=limites[dia]
+        for pos,s in enumerate(horarios_configurados()[seg][:maximo],1):
             slots.append({
                 "Turma": row_turma["Turma"],
                 "Sala": row_turma["Sala"],
@@ -1099,7 +1122,8 @@ def obter_slots_ativos_turma(row_turma):
                 "Inicio": s["inicio"],
                 "Fim": s["fim"],
                 "Min_Ini": time_to_min(s["inicio"]),
-                "Min_Fim": time_to_min(s["fim"])
+                "Min_Fim": time_to_min(s["fim"]),
+                "Obrigatorio":pos<=minimo,
             })
     return slots
 
@@ -1419,9 +1443,16 @@ def auditar_solucao(grade,coord_auto,matriz,turmas,professores,grupos,fixas,coor
     def chave_slot(sl):
         return (sl["Turma"],sl["Dia"],sl["Inicio"]+" - "+sl["Fim"],str(sl["Sala"]))
     previstos = {chave_slot(sl) for lista in slots.values() for sl in lista}
+    obrigatorios={chave_slot(sl) for lista in slots.values() for sl in lista if sl.get("Obrigatorio",True)}
     reais = [(r["Turma"],r["Dia"],r["Horario"],str(r["Sala"])) for r in grade.to_dict("records")]
-    if len(reais)!=len(set(reais)) or set(reais)!=previstos:
+    conjunto_reais=set(reais)
+    if len(reais)!=len(conjunto_reais) or not obrigatorios.issubset(conjunto_reais) or not conjunto_reais.issubset(previstos):
         erros.append("Cobertura de horários, turmas ou salas diferente da configuração.")
+    for turma,lista in slots.items():
+        for dia in DIAS_SEMANA:
+            ordem=[chave_slot(sl) in conjunto_reais for sl in lista if sl["Dia"]==dia]
+            if any(not a and b for a,b in zip(ordem,ordem[1:])):
+                erros.append("Janela entre aulas da turma: "+str(turma)+" / "+dia)
     from collections import Counter
     def vinculo(r):
         return (r["Turma"],r["Disciplina"],nomes_docentes(r["Professor"]))
@@ -2064,7 +2095,10 @@ def gerar_grade_ortools(referencia=None,limite_segundos=None):
         return None, "Informe limites diários inteiros e positivos."
     slots_por_turma = {}
     for _, row in turmas_df.iterrows():
-        slots = obter_slots_ativos_turma(row)
+        try:
+            slots = obter_slots_ativos_turma(row)
+        except (ValueError,TypeError,KeyError) as e:
+            return None,str(e)
         if row["Segmento"].endswith(row["Turno"]) is False:
             return None, f"Turno incompatível com o segmento da turma {row['Turma']}."
         if st.session_state.regras["bloquear_extensao"] and row["Turno"] == "Tarde" and any(sl["Dia"] in ("Segunda", "Sexta") and sl["Aula"] == "6ª Aula" for sl in slots):
@@ -2072,8 +2106,9 @@ def gerar_grade_ortools(referencia=None,limite_segundos=None):
         slots_por_turma[row["Turma"]] = slots
     for turma, slots in slots_por_turma.items():
         carga = int(cargas[matriz_df["Turma"] == turma].sum())
-        if carga != len(slots):
-            return None, f"Matriz incompleta ou excedente: {turma} possui {len(slots)} tempos e {carga} aulas cadastradas."
+        minimo=sum(sl.get("Obrigatorio",True) for sl in slots)
+        if not minimo<=carga<=len(slots):
+            return None, f"Matriz incompleta ou excedente: {turma} permite de {minimo} a {len(slots)} tempos e tem {carga} aulas cadastradas."
 
     try:
         grupos_linha, grupos_cfg = validar_grupos_compartilhados(matriz_df,st.session_state.grupos_compartilhados_df,slots_por_turma)
@@ -2241,14 +2276,22 @@ def gerar_grade_ortools(referencia=None,limite_segundos=None):
                 for v in presentes[1:]:
                     model.Add(v==presentes[0])
 
-    # A matriz tem exatamente tantos tempos quanto cada turma dispõe.
-    # Explicitar a igualdade reforça a propagação do solver.
+    # O currículo define a carga semanal. Tempos opcionais só podem ocorrer
+    # após os anteriores, sem janelas para alunos dentro do dia.
     for turma,slots in slots_por_turma.items():
-        for j in range(len(slots)):
+        anteriores={}
+        for j,sl in enumerate(slots):
             vs=alocacoes_por_turma_slot.get((turma,j),[])
-            if not vs:
-                return None,"Nenhuma aula disponível para um dos tempos de "+str(turma)
-            model.Add(sum(vs)==1)
+            if sl.get("Obrigatorio",True):
+                if not vs:
+                    return None,"Nenhuma aula disponível para um dos tempos obrigatórios de "+str(turma)
+                model.Add(sum(vs)==1)
+            else:
+                if vs:
+                    model.Add(sum(vs)<=1)
+                    if sl["Dia"] in anteriores:
+                        model.Add(sum(vs)<=anteriores[sl["Dia"]])
+            anteriores[sl["Dia"]]=sum(vs)
 
     def compactar_ocupacoes(lista,nome):
         por_tempo={}
@@ -2490,6 +2533,7 @@ class PDFPortaSala(FPDF):
         self.ln()
 
         slots_seg = horarios_configurados()[seg]
+        aulas_publicadas={(r["Dia"],r["Aula"]) for r in grade_df[grade_df["Turma"]==turma_nome].to_dict("records")}
         dias_6 = [d.strip() for d in str(turma_row["Dias_6_Aula"]).split(",") if d.strip()]
 
         for s in slots_seg:
@@ -2505,7 +2549,7 @@ class PDFPortaSala(FPDF):
                 x_curr = self.get_x()
                 y_curr = self.get_y()
 
-                if aula_lbl == "6ª Aula" and dia not in dias_6:
+                if (aulas_publicadas and (dia,aula_lbl) not in aulas_publicadas) or (not aulas_publicadas and aula_lbl == "6ª Aula" and dia not in dias_6):
                     self.set_fill_color(235, 235, 235)
                     self.set_text_color(130, 130, 130)
                     self.set_font("Helvetica", "I", 7.5)
@@ -3032,14 +3076,14 @@ elif modulo == "Identidade visual":
 # ==============================================================================
 elif modulo == "Turmas e salas físicas":
     st.subheader("🏫 Estrutura de Turmas, Turnos e Salas Físicas")
-    st.info("Edite diretamente na tabela abaixo o vínculo de cada turma com sua sala física e os dias em que há 6ª aula (estendida).")
+    st.info("Configure turma, segmento, turno e sala. A coluna Dias_6_Aula é usada apenas no modo legado; com distribuição automática, o motor define as saídas pela matriz e pelos limites diários em Regras e disponibilidade.")
 
     turmas_editadas = st.data_editor(
         st.session_state.turmas_df,
         num_rows="dynamic",
         use_container_width=True,
         column_config={
-            "Segmento": st.column_config.SelectboxColumn("Segmento", options=["Fund II Manhã", "Médio Manhã", "Fund II Tarde"], required=True),
+            "Segmento": st.column_config.SelectboxColumn("Segmento", options=list(horarios_configurados()), required=True),
             "Turno": st.column_config.SelectboxColumn("Turno", options=["Manhã", "Tarde"], required=True),
             "Sala": st.column_config.TextColumn("Sala Física", required=True),
         }
@@ -3650,13 +3694,50 @@ elif modulo == "Regras e disponibilidade":
     st.caption("Intervalos configurados: " + (", ".join(pausas) or "nenhum"))
     st.divider()
     regras = st.session_state.regras
+    st.markdown("#### Distribuição automática da carga semanal")
+    st.caption("Informe os limites de aulas diárias por segmento e turno. O motor escolhe os dias estendidos pela carga curricular de cada turma. Sem esta opção, preserva-se a configuração anterior de Dias_6_Aula.")
+    politicas=regras.get("distribuicao_diaria",{})
+    seg_dist=st.selectbox("Segmento e turno para distribuição",list(horarios_configurados()),key="dist_dia_seg")
+    max_tempos=len(horarios_configurados()[seg_dist])
+    politica=politicas.get(seg_dist)
+    with st.form("dist_dia_"+seg_dist+"_"+str(st.session_state.get("_rev",0))):
+        automatica=st.checkbox("Motor define os dias de saída",value=politica is not None)
+        novas={}
+        for dia in DIAS_SEMANA:
+            padrao_max=5 if seg_dist.endswith("Tarde") and dia in ("Segunda","Sexta") and regras.get("bloquear_extensao") else max_tempos
+            padrao_max=min(padrao_max,max_tempos)
+            l=(politica or {}).get(dia,{"minimo":min(5,padrao_max),"maximo":padrao_max})
+            a,b=st.columns(2)
+            minimo=a.number_input(dia+" — mínimo",0,max_tempos,min(int(l["minimo"]),max_tempos),step=1,key="dist_min_"+dia)
+            maximo=b.number_input(dia+" — máximo",0,max_tempos,min(int(l["maximo"]),max_tempos),step=1,key="dist_max_"+dia)
+            novas[dia]={"minimo":int(minimo),"maximo":int(maximo)}
+        if st.form_submit_button("Salvar política de distribuição"):
+            if automatica and any(v["minimo"]>v["maximo"] for v in novas.values()):
+                st.error("O mínimo não pode exceder o máximo.")
+            elif automatica and seg_dist.endswith("Tarde") and regras.get("bloquear_extensao") and any(novas[d]["maximo"]>5 for d in ("Segunda","Sexta")):
+                st.error("Segunda e sexta estão limitadas a cinco aulas pela regra de extensão.")
+            else:
+                anterior=dict(regras)
+                atualizado=dict(politicas)
+                if automatica:
+                    atualizado[seg_dist]=novas
+                else:
+                    atualizado.pop(seg_dist,None)
+                st.session_state.regras=dict(regras,distribuicao_diaria=atualizado)
+                ok,msg=salvar_em_disco()
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.session_state.regras=anterior
+                    st.error(msg)
     with st.form("regras_form"):
         coord = st.number_input("Coordenação semanal por docente (minutos)", 0, 600, int(regras["coordenacao_min"]), step=5)
         intervalo = st.number_input("Intervalo mínimo entre turnos (minutos)", 0, 240, int(regras["intervalo_min"]), step=5)
         extensao = st.checkbox("Impedir sexta aula vespertina às segundas e sextas", value=bool(regras["bloquear_extensao"]))
         peso_janelas = st.slider("Importância da redução de períodos ociosos", 0, 5, int(regras.get("peso_janelas",1)), help="0 desativa; 5 aumenta a prioridade. A métrica inclui pausas dentro do turno, inclusive recreio, nesta versão.")
         if st.form_submit_button("Salvar regras"):
-            st.session_state.regras = {"coordenacao_min": coord, "intervalo_min": intervalo, "bloquear_extensao": extensao, "peso_janelas": peso_janelas}
+            st.session_state.regras = dict(regras,coordenacao_min=coord,intervalo_min=intervalo,bloquear_extensao=extensao,peso_janelas=peso_janelas)
             st.success("Regras salvas na sessão.")
     st.markdown("#### Preferências de disponibilidade")
     st.caption("Informe horários que o professor prefere evitar. Peso 1 a 5. Não bloqueiam aulas; o motor tenta respeitá-los.")
@@ -4008,7 +4089,7 @@ elif modulo == "Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
 
     st.markdown("#### 1. Matriz de Aulas por Turma e Professor")
-    st.caption("Adicione ou edite as disciplinas e a quantidade de aulas semanais de cada turma.")
+    st.caption("Adicione ou edite as disciplinas e a quantidade de aulas semanais de cada turma. Quando a distribuição automática estiver habilitada, o motor escolhe os dias estendidos dentro dos limites configurados.")
     if st.session_state.matriz_df["Professor"].astype(str).str.contains("/",regex=False).any():
         st.info("Matriz com aulas compartilhadas. Configure os agrupamentos e os horários específicos em Aulas compartilhadas. A geração também exige coordenação e demais restrições válidas.")
     matriz_editada = st.data_editor(
@@ -4094,6 +4175,9 @@ elif modulo == "Geração da grade regular":
             with st.expander("Ver proposta completa"):
                 st.dataframe(previa["grade"],hide_index=True,use_container_width=True)
                 st.dataframe(previa["coord"],hide_index=True,use_container_width=True)
+                saidas=previa["grade"].assign(Saida=previa["grade"]["Horario"].str.split(" - ").str[-1]).groupby(["Turma","Turno","Dia"],as_index=False).agg(Aulas=("Horario","size"),Saida=("Saida","max"))
+                st.markdown("**Saídas calculadas por turma e dia**")
+                st.dataframe(saidas,hide_index=True,use_container_width=True)
             st.download_button("Baixar prévia e comparação",gerar_excel_bytes({"Previa":previa["grade"],"Alteracoes":diff,"Coordenacao":previa["coord"]}),file_name="previa_grade.xlsx")
             confirmar = st.checkbox("Confirmo que revisei esta prévia e desejo publicá-la.",key="aprovar_previa_"+str(previa.get("geracao_id",id(previa))))
             if st.button("Publicar grade revisada",type="primary",disabled=not confirmar):
