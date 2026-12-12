@@ -23,7 +23,7 @@ NAMES = {
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
-    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes",
+    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -136,6 +136,32 @@ class EngineTests(unittest.TestCase):
         disponiveis.loc[0,"Valido_De"]="2027-02-01"
         self.s.disponibilidade_df=pd.DataFrame([{"Professor":"P5","Dia":"Segunda","Inicio":"07:00","Fim":"12:00"}])
         self.assertTrue(candidatos().empty)
+
+    def test_segment_of_covered_class_and_fifty_minute_units(self):
+        profs=pd.DataFrame({"Professor":["P1","P2","P3"]})
+        reg=pd.DataFrame([
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":50,"Segmento":"Médio Manhã"},
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":50,"Segmento":"Fund II Tarde"},
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":50,"Segmento":"Fund II Manhã"},
+            {"Titular":"P1","Substituto":"P2","Status":"Confirmada","Minutos":50,"Segmento":"Médio Manhã"},
+            {"Titular":"P1","Substituto":"P2","Status":"Cancelada","Minutos":50,"Segmento":"Fund II Tarde"},
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":40,"Segmento":"Médio Manhã"},
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":50,"Segmento":"Desconhecido"}
+        ])
+        r=self.f["resumo_substituicoes_docentes"](profs,reg).set_index("Professor")
+        self.assertEqual(r.loc["P2","Fund. II (h/a)"],2)
+        self.assertEqual(r.loc["P2","Médio (h/a)"],1)
+        self.assertEqual(r.loc["P2","Total h/a de 50 min"],3)
+        self.assertEqual(r.loc["P2","Conferir antes da folha"],2)
+        self.assertEqual(r.loc["P2","Minutos realizados"],240)
+        self.assertEqual(r.loc["P3","Total h/a de 50 min"],0)
+        detalhe=self.f["resumo_substituicoes_segmentos"](profs,reg)
+        seg=detalhe[detalhe.Professor=="P2"].set_index("Segmento")
+        self.assertEqual(seg.loc["Ensino Fundamental II","Horas-aula de 50 min"],2)
+        self.assertEqual(seg.loc["Ensino Médio","Conferir antes da folha"],1)
+        self.assertEqual(seg.loc["Segmento a conferir","Conferir antes da folha"],1)
+        self.assertEqual(self.f["segmento_remuneracao"]("Fund I Manhã"),"Ensino Fundamental I")
+        self.assertEqual(self.f["segmento_remuneracao"]("Ensino Fundamental"),"Fundamental — etapa a conferir")
 
     def test_report_includes_all_teachers_and_distinguishes_status(self):
         profs=pd.DataFrame({"Professor":["P1","P2","P3","P4"]})
