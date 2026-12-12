@@ -15,6 +15,7 @@ NAMES = {
     "janelas_coordenacao", "conflito_coordenacao", "datas_suspensas",
     "chave_horario_grade", "assinatura_aula", "indexar_grade_comparacao",
     "comparar_grades", "gerar_grade_ortools", "diagnosticar_grade", "auditar_solucao",
+    "consolidar_distribuicao", "resumir_distribuicao", "substituir_docente_vinculos",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -108,6 +109,26 @@ class EngineTests(unittest.TestCase):
         grade,msg=self.f["gerar_grade_ortools"]()
         self.assertIsNone(grade)
         self.assertIn("compartilhadas",msg)
+
+    def test_distribution_summary_matches_matrix(self):
+        det=self.f["consolidar_distribuicao"](self.s.matriz_df,self.s.turmas_df)
+        resumo=self.f["resumir_distribuicao"](det)
+        self.assertEqual(len(det),4)
+        self.assertEqual(int(resumo["Turma-tempos"].sum()),20)
+        self.assertEqual(int(resumo.loc[resumo.Disciplina=="EDF","Turma-tempos"].iloc[0]),4)
+
+    def test_group_substitution_preserves_load_and_locks(self):
+        m,g,f,diff=self.f["substituir_docente_vinculos"](self.s.matriz_df,self.s.grupos_compartilhados_df,self.s.aulas_fixadas_df,self.s.turmas_df,self.s.professores_df,[0],"P1","P3",90)
+        self.assertEqual(len(diff),2)
+        self.assertEqual(m.Aulas_Semana.tolist(),self.s.matriz_df.Aulas_Semana.tolist())
+        self.assertEqual(set(m.loc[m.Disciplina=="EDF","Professor"]),{"P3 / P2"})
+        self.assertEqual(g.iloc[0].Professor,"P3 / P2")
+        self.assertEqual(f.iloc[0].Professor,"P3 / P2")
+        self.assertEqual(self.s.matriz_df.iloc[0].Professor,"P1 / P2")
+
+    def test_reject_substitution_by_group_partner(self):
+        with self.assertRaises(ValueError):
+            self.f["substituir_docente_vinculos"](self.s.matriz_df,self.s.grupos_compartilhados_df,self.s.aulas_fixadas_df,self.s.turmas_df,self.s.professores_df,[0],"P1","P2",90)
 
     def test_incomplete_matrix_rejected(self):
         self.s.matriz_df.loc[2,"Aulas_Semana"]=7
