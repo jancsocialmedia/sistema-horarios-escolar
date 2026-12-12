@@ -4,6 +4,8 @@ from ortools.sat.python import cp_model
 from fpdf import FPDF
 import io
 import html
+import unicodedata
+from difflib import SequenceMatcher
 import os
 import json
 import base64
@@ -354,6 +356,59 @@ def calcular_carga_modalidades(df_esc):
     )
     resumo["Horas_Semanais"] = resumo["Horas_Semanais"].round(2)
     return df_calc, resumo
+
+def normalizar_nome_docente(nome):
+    return " ".join("".join(c for c in unicodedata.normalize("NFKD",str(nome).casefold()) if not unicodedata.combining(c)).split())
+
+def sugerir_docentes(nomes, cadastro):
+    cadastro = sorted(set(cadastro))
+    linhas = []
+    for nome in sorted(set(nomes)):
+        if nome in cadastro:
+            continue
+        n = normalizar_nome_docente(nome)
+        exatos = [p for p in cadastro if normalizar_nome_docente(p)==n]
+        prefixos = [p for p in cadastro if normalizar_nome_docente(p).startswith(n+" ") or n.startswith(normalizar_nome_docente(p)+" ")]
+        similares = sorted(((SequenceMatcher(None,n,normalizar_nome_docente(p)).ratio(),p) for p in cadastro),reverse=True)
+        candidatos = exatos or prefixos or [p for score,p in similares if score>=0.76][:3]
+        criterio = "Acentuação ou caixa" if exatos else "Nome parcial" if prefixos else "Semelhança textual" if candidatos else "Sem sugestão"
+        linhas.append({"Nome histórico":nome,"Sugestões":" | ".join(candidatos),"Critério":criterio,"Situação":"Conferência necessária"})
+    return pd.DataFrame(linhas,columns=["Nome histórico","Sugestões","Critério","Situação"])
+
+def diagnosticar_grade(df):
+    registros = []
+    grupos = {}
+    alertas = []
+    for i,r in enumerate(df.to_dict("records")):
+        try:
+            ini,fim = str(r["Horario"]).split(" - ",1)
+            if not all(re.fullmatch(r"(?:[01]\\d|2[0-3]):[0-5]\\d",v.strip()) for v in (ini,fim)):
+                raise ValueError("Formato inválido")
+            a,b = time_to_min(ini.strip()),time_to_min(fim.strip())
+            if b<=a or r["Dia"] not in DIAS_SEMANA:
+                raise ValueError("Dia ou intervalo inválido")
+        except (ValueError,TypeError,KeyError):
+            alertas.append({"Tipo":"Dado inválido","Recurso":str(r.get("Turma","")),"Dia":str(r.get("Dia","")),"Horário A":str(r.get("Horario","")),"Turma A":str(r.get("Turma","")),"Disciplina A":str(r.get("Disciplina","")),"Horário B":"","Turma B":"","Disciplina B":"","Situação":"Conferir horário"})
+            continue
+        recursos = [("Turma",r.get("Turma")),("Sala",r.get("Sala"))]
+        prof = r.get("Professor")
+        recursos += [("Docente",n.strip()) for n in str(prof).split("/") if pd.notna(prof)]
+        for tipo,rec in set(recursos):
+            if pd.isna(rec) or not str(rec).strip():
+                continue
+            chave = (tipo,str(rec).strip(),r["Dia"])
+            grupos.setdefault(chave,[]).append((a,b,i,r))
+    for (tipo,rec,dia),itens in grupos.items():
+        itens.sort(key=lambda x:(x[0],x[1],x[2]))
+        for i,(a,b,_,r) in enumerate(itens):
+            for c,d,_,q in itens[i+1:]:
+                if c>=b:
+                    break
+                if not intervals_overlap(a,b,c,d):
+                    continue
+                compartilhado = tipo=="Docente" and a==c and b==d and r["Professor"]==q["Professor"] and r["Disciplina"]==q["Disciplina"] and r["Turma"]!=q["Turma"]
+                registros.append({"Tipo":tipo,"Recurso":rec,"Dia":dia,"Horário A":r["Horario"],"Turma A":r["Turma"],"Disciplina A":r["Disciplina"],"Horário B":q["Horario"],"Turma B":q["Turma"],"Disciplina B":q["Disciplina"],"Situação":"Possível compartilhamento" if compartilhado else "Conferir sobreposição"})
+    return pd.DataFrame(registros+alertas,columns=["Tipo","Recurso","Dia","Horário A","Turma A","Disciplina A","Horário B","Turma B","Disciplina B","Situação"])
 
 def gerar_excel_bytes(sheets_dict):
     output = io.BytesIO()
@@ -956,6 +1011,7 @@ with st.sidebar:
             "Calendário acadêmico",
             "Importação de cadastros",
             "Análise da grade histórica",
+            "Diagnóstico de conflitos",
             "Turmas e salas físicas",
             "Professores e carga horária",
             "Regras e disponibilidade",
@@ -1410,12 +1466,38 @@ elif modulo == "Análise da grade histórica":
         with abas[3]:
             st.caption("Registros com mais de um nome de professor. Agrupamentos precisam ser confirmados antes de gerar nova grade.")
             st.dataframe(compartilhadas,hide_index=True,use_container_width=True)
+        sugestoes = sugerir_docentes(carga["Professor"],cad)
         with abas[4]:
             diverg = carga[carga["Cadastro"]=="Conferir identificação"]
             st.metric("Nomes sem correspondência exata",len(diverg))
-            st.dataframe(diverg[["Professor","Cadastro"]],hide_index=True,use_container_width=True)
+            st.dataframe(sugestoes,hide_index=True,use_container_width=True)
+            st.caption("Sugestões textuais não comprovam identidade. Nenhum vínculo é aplicado automaticamente.")
             st.caption("Não são criados cadastros automaticamente. Compare abreviações, grafias e alterações do corpo docente.")
-        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.download_button("Baixar análise histórica em Excel",gerar_excel_bytes({"Matriz historica":matriz,"Carga docente":carga,"Turmas e salas":turma_total,"Compartilhadas":compartilhadas,"Conciliacao docente":sugestoes}),file_name="analise_grade_historica.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+elif modulo == "Diagnóstico de conflitos":
+    st.title("Diagnóstico de conflitos")
+    st.caption("Consulta não destrutiva por sobreposição real de minutos. Analisa uma grade regular por vez, sem misturar períodos.")
+    origem = st.radio("Origem",["Grade histórica","Grade gerada"],horizontal=True,key="diag_origem")
+    df = st.session_state.grade_historica_df if origem=="Grade histórica" else st.session_state.grade_gerada_df
+    if df.empty:
+        st.info("Nenhuma aula disponível nesta fonte.")
+    else:
+        diag = diagnosticar_grade(df)
+        col = st.columns(4)
+        for c,tipo in zip(col[:3],["Turma","Sala","Docente"]):
+            c.metric(tipo,int(((diag["Tipo"]==tipo)&(diag["Situação"]=="Conferir sobreposição")).sum()))
+        col[3].metric("Possíveis compartilhamentos",int((diag["Situação"]=="Possível compartilhamento").sum()))
+        invalidos = int((diag["Tipo"]=="Dado inválido").sum())
+        if invalidos:
+            st.warning(f"{invalidos} registros não puderam ser analisados.")
+        if diag.empty:
+            st.success("Nenhuma sobreposição detectada nos registros analisados.")
+        else:
+            filtro = st.multiselect("Filtrar tipo",sorted(diag["Tipo"].unique()),key="diag_tipo")
+            st.dataframe(diag[diag["Tipo"].isin(filtro)] if filtro else diag,hide_index=True,use_container_width=True)
+        st.caption("Nomes são comparados literalmente após separar docentes por barra. Possível compartilhamento não é confirmação. Acompanhamentos, escolinhas, disponibilidade e coordenação ainda não fazem parte deste diagnóstico.")
+        st.download_button("Baixar diagnóstico em Excel",gerar_excel_bytes({"Diagnostico":diag}),file_name="diagnostico_grade.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 elif modulo == "Geração da grade regular":
     st.subheader("⚙️ Matriz Curricular e Geração da Grade Regular")
