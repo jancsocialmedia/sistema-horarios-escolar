@@ -22,7 +22,7 @@ NAMES = {
     "texto_celula", "booleano_celula", "ler_intervalo", "margem_minutos",
     "compromissos_cadastrados", "fixacoes_da_protecao", "conferir_protecao", "turno_intervalo",
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
-    "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
+    "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos", "comparar_regular_acompanhamento", "custo_proximidade_acompanhamento",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
     "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes", "segmento_remuneracao", "resumo_substituicoes_segmentos", "data_calendario", "validar_periodo_calendario", "validar_eventos_calendario", "calendario_da_unidade", "resumo_dias_calendario",
 }
@@ -282,6 +282,32 @@ class EngineTests(unittest.TestCase):
         grade,msg=self.f["gerar_grade_ortools"]()
         self.assertIsNone(grade)
         self.assertIn("fixada",msg)
+
+    def test_compare_accompaniment_to_regular_schedule(self):
+        grade=pd.DataFrame([
+            {"Turma":"T1","Professor":"P1 / P2","Disciplina":"MAT","Dia":"Terça","Horario":"07:20 - 08:10","Turno":"Manhã","Sala":"S1"},
+            {"Turma":"T2","Professor":"P1","Disciplina":"MAT","Dia":"Terça","Horario":"08:10 - 09:00","Turno":"Manhã","Sala":"S2"},
+        ])
+        ap=pd.DataFrame([
+            {"Professor":"P3","Professor_Origem":"P1","Disciplina":"MAT","Series_Atendidas":"6º","Turno_Origem":"Manhã","Dia":"Terça","Inicio":"13:20","Fim":"14:10","Sala":"AP1"},
+            {"Professor":"P2","Disciplina":"MAT","Series_Atendidas":"6º","Turno_Origem":"Tarde","Dia":"Terça","Inicio":"07:20","Fim":"08:10","Sala":"S1"},
+            {"Professor":"P4","Disciplina":"POR","Series_Atendidas":"6º","Turno_Origem":"Manhã","Dia":"Quarta","Inicio":"13:20","Fim":"14:10","Sala":"AP1"},
+        ])
+        comp=self.f["comparar_regular_acompanhamento"](grade,ap,self.s.turmas_df,historico=True)
+        self.assertEqual(comp.iloc[0]["Professor comparado"],"P1")
+        self.assertEqual(comp.iloc[0]["Aulas no mesmo dia"],2)
+        self.assertEqual(comp.iloc[0]["Menor distância regular (min)"],260)
+        self.assertEqual(comp.iloc[0]["Séries com vínculo na disciplina"],"6º")
+        self.assertTrue(comp.iloc[1]["Choque docente"])
+        self.assertTrue(comp.iloc[1]["Choque sala"])
+        self.assertFalse(comp.iloc[2]["Docente na grade"])
+        atual=self.f["comparar_regular_acompanhamento"](grade,ap,self.s.turmas_df)
+        self.assertFalse(atual.iloc[0]["Docente na grade"])
+        evento={"dia":"Terça","professores":{"P1"},"a":540,"b":590}
+        regular=[{"dia":"Terça","professores":{"P1"},"a":490,"b":540}]
+        custo=self.f["custo_proximidade_acompanhamento"]
+        self.assertEqual(custo(evento,regular),0)
+        self.assertEqual(custo(dict(evento,dia="Quarta"),regular),16)
 
     def test_accompaniment_independent_and_same_audience(self):
         grade,coord=self.solve()
