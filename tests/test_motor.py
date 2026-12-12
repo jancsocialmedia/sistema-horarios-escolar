@@ -23,7 +23,7 @@ NAMES = {
     "atividade_evento", "eventos_regulares", "eventos_compartilhados_integracao",
     "conflito_eventos", "conflitos_integrados", "gerar_acompanhamentos",
     "hash_estado_previa", "quadro_previa", "restaurar_quadro_previa", "previa_compativel",
-    "validar_disponibilidade_substituicoes", "candidatos_substituicao",
+    "validar_disponibilidade_substituicoes", "candidatos_substituicao", "resumo_substituicoes_docentes",
 }
 CONSTANTS = {"DIAS_SEMANA", "SLOTS_DEFINICAO", "SCHEMAS"}
 
@@ -136,6 +136,27 @@ class EngineTests(unittest.TestCase):
         disponiveis.loc[0,"Valido_De"]="2027-02-01"
         self.s.disponibilidade_df=pd.DataFrame([{"Professor":"P5","Dia":"Segunda","Inicio":"07:00","Fim":"12:00"}])
         self.assertTrue(candidatos().empty)
+
+    def test_report_includes_all_teachers_and_distinguishes_status(self):
+        profs=pd.DataFrame({"Professor":["P1","P2","P3","P4"]})
+        reg=pd.DataFrame([
+            {"Titular":"P1","Substituto":"P2","Status":"Realizada","Minutos":50},
+            {"Titular":"P1","Substituto":"P2","Status":"Confirmada","Minutos":50},
+            {"Titular":"P3","Substituto":"P2","Status":"Cancelada","Minutos":50},
+            {"Titular":"P1","Substituto":"Professor antigo","Status":"Realizada","Minutos":100}
+        ])
+        r=self.f["resumo_substituicoes_docentes"](profs,reg).set_index("Professor")
+        self.assertEqual(set(r.index),{"P1","P2","P3","P4","Professor antigo"})
+        self.assertEqual(r.loc["P2","Realizadas"],1)
+        self.assertEqual(r.loc["P2","Confirmadas"],1)
+        self.assertEqual(r.loc["P2","Canceladas"],1)
+        self.assertEqual(r.loc["P2","Minutos realizados"],50)
+        self.assertEqual(r.loc["P1","Aulas próprias com cobertura ativa"],3)
+        self.assertEqual(r.loc["P4","Realizadas"],0)
+        self.assertEqual(r.loc["P4","Horas realizadas"],"0h00")
+        vazio=self.f["resumo_substituicoes_docentes"](profs,reg.iloc[0:0])
+        self.assertEqual(len(vazio),4)
+        self.assertEqual(vazio["Realizadas"].sum(),0)
 
     def test_substitute_shared_class_rejected(self):
         grade,_=self.solve()
